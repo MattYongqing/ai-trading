@@ -59,11 +59,21 @@ try {
     $local = (git rev-parse HEAD).Trim()
     $remote = (git rev-parse origin/main).Trim()
 
+    # Containers only read .env when they are created, so restart them if it changed.
+    $envHashFile = Join-Path $PSScriptRoot "state\.env.sha256"
+    $envHash = if (Test-Path .env) { (Get-FileHash .env -Algorithm SHA256).Hash } else { "" }
+    $envChanged = -not (Test-Path $envHashFile) -or ((Get-Content $envHashFile -ErrorAction SilentlyContinue) -ne $envHash)
+
     if ($local -eq $remote -and -not $Force) {
-        # Nothing new. Still make sure the bot is running.
+        # No new code. Still make sure the bot is running with the current .env.
         if (Wait-Docker) {
-            $running = docker compose ps --status running --services 2>$null
-            if (-not ($running -match "papertrader")) { Log "Containers not running; starting them."; docker compose up -d | Out-Null }
+            if ($envChanged) {
+                docker compose up -d --force-recreate 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) { Set-Content $envHashFile $envHash; Log ".env changed; containers restarted."; Notify "Paper trader restarted with updated .env settings." }
+            } else {
+                $running = docker compose ps --status running --services 2>$null
+                if (-not ($running -match "papertrader")) { Log "Containers not running; starting them."; docker compose up -d 2>&1 | Out-Null }
+            }
         }
         Log "Up to date ($($local.Substring(0,7)))."
         exit 0
@@ -76,8 +86,9 @@ try {
     if (Test-Path .venv) { & .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt }
 
     if (-not (Wait-Docker)) { throw "Docker Desktop is not running and could not be started" }
-    docker compose up -d --build 2>&1 | Out-Null
+    docker compose up -d --build --force-recreate 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker compose build failed; run 'docker compose up -d --build' to see why" }
+    Set-Content $envHashFile $envHash
 
     $new = (git rev-parse --short HEAD).Trim()
     Log "Updated to $new"

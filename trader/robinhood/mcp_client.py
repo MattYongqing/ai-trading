@@ -98,13 +98,18 @@ def _callback_server() -> tuple[HTTPServer, dict]:
     return srv, result
 
 
-class RobinhoodMCP:
-    """Synchronous wrapper: each call opens a short MCP session (the bot only makes a few calls a day)."""
+class OAuthMCP:
+    """Synchronous wrapper around a remote MCP server that uses OAuth sign-in.
+    Each call opens a short session (the bots make only a few calls a day)."""
 
-    def __init__(self, state_dir: Path, interactive: bool = False, server_url: str = SERVER_URL):
-        self.storage = FileTokenStorage(Path(state_dir) / "robinhood_oauth.json")
+    LOGIN_CMD = "python -m trader robinhood login"
+
+    def __init__(self, state_dir: Path, interactive: bool = False, server_url: str = SERVER_URL,
+                 token_file: str = "robinhood_oauth.json", client_name: str = "Paper Trader (ai-trading)"):
+        self.storage = FileTokenStorage(Path(state_dir) / token_file)
         self.interactive = interactive
         self.server_url = server_url
+        self.client_name = client_name
         self._tools: dict[str, dict] | None = None
 
     # ------------------------------------------------------------------ auth
@@ -112,18 +117,18 @@ class RobinhoodMCP:
         from mcp.client.auth import OAuthClientProvider
         from mcp.shared.auth import OAuthClientMetadata
 
-        meta = OAuthClientMetadata(client_name="Paper Trader (ai-trading)", redirect_uris=[REDIRECT_URI],
+        meta = OAuthClientMetadata(client_name=self.client_name, redirect_uris=[REDIRECT_URI],
                                    grant_types=["authorization_code", "refresh_token"], response_types=["code"],
                                    token_endpoint_auth_method="none")
         holder: dict = {}
 
         async def redirect_handler(url: str) -> None:
             if not self.interactive:
-                raise LoginRequired("Robinhood sign-in needed: run `python -m trader robinhood login` on your PC")
+                raise LoginRequired(f"Sign-in needed: run `{self.LOGIN_CMD}` on your PC")
             srv, result = _callback_server()
             holder["srv"], holder["result"] = srv, result
             threading.Thread(target=srv.handle_request, daemon=True).start()
-            print("\nOpening Robinhood sign-in in your browser. If it doesn't open, visit:\n" + url + "\n")
+            print("\nOpening the sign-in page in your browser. If it doesn't open, visit:\n" + url + "\n")
             webbrowser.open(url)
 
         async def callback_handler():
@@ -137,7 +142,7 @@ class RobinhoodMCP:
                 srv.server_close()
             r = holder.get("result", {})
             if not r.get("code"):
-                raise LoginRequired(f"Robinhood sign-in did not complete ({r.get('error') or 'timed out'})")
+                raise LoginRequired(f"Sign-in did not complete ({r.get('error') or 'timed out'})")
             return r["code"], r.get("state")
 
         return OAuthClientProvider(server_url=self.server_url, client_metadata=meta, storage=self.storage,
@@ -154,7 +159,7 @@ class RobinhoodMCP:
 
     def _run(self, fn):
         if not self.interactive and not self.storage.has_tokens():
-            raise LoginRequired("Robinhood isn't connected yet: run `python -m trader robinhood login` on your PC")
+            raise LoginRequired(f"Not connected yet: run `{self.LOGIN_CMD}` on your PC")
         try:
             return anyio.run(self._session_call, fn)
         except LoginRequired:
@@ -165,7 +170,7 @@ class RobinhoodMCP:
                 inner = inner.exceptions[0]
             if isinstance(inner, LoginRequired):
                 raise inner
-            raise RuntimeError(f"Robinhood MCP error: {type(inner).__name__}: {inner}") from e
+            raise RuntimeError(f"MCP error ({self.server_url}): {type(inner).__name__}: {inner}") from e
 
     def tools(self) -> dict[str, dict]:
         """{tool name: {"description": ..., "input_schema": {...}}} (cached)."""
@@ -188,7 +193,7 @@ class RobinhoodMCP:
         res = self._run(go)
         payload = parse_result(res)
         if getattr(res, "isError", False):
-            raise RuntimeError(f"Robinhood {tool} failed: {payload}")
+            raise RuntimeError(f"{tool} failed: {payload}")
         return payload
 
 
@@ -199,14 +204,18 @@ def _call_many_impl(self, pairs):
             try:
                 res = await session.call_tool(tool, {k: v for k, v in (args or {}).items() if v is not None})
                 data = parse_result(res)
-                out.append(RuntimeError(f"Robinhood {tool} failed: {data}") if getattr(res, "isError", False) else data)
+                out.append(RuntimeError(f"{tool} failed: {data}") if getattr(res, "isError", False) else data)
             except Exception as e:  # one failed lookup shouldn't sink the rest
                 out.append(e)
         return out
     return self._run(go)
 
 
-RobinhoodMCP.call_many = _call_many_impl  # [(tool, args), ...] over ONE session -> [result or Exception, ...]
+OAuthMCP.call_many = _call_many_impl  # [(tool, args), ...] over ONE session -> [result or Exception, ...]
+
+
+class RobinhoodMCP(OAuthMCP):
+    LOGIN_CMD = "python -m trader robinhood login"
 
 
 def parse_result(res) -> Any:

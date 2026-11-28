@@ -151,6 +151,19 @@ Command line (from this folder, with the venv active):
 `python -m trader --config config.robinhood.yaml robinhood login | check [--raw]`, plus the usual
 `status`, `run --dry-run`, and so on with the same `--config`.
 
+## All accounts tab (Robinhood + Webull, view-only)
+
+The **💼 All accounts** tab, on both dashboards, shows every connected brokerage account: all your
+Robinhood accounts plus Webull. You get totals, today's change, profit/loss, a value-by-account bar, a
+top-holdings donut, a combined holdings table (the same stock across accounts is added up) and a
+position table for each account. It's strictly view-only.
+
+- **Robinhood:** appears once you've run `Connect Robinhood.cmd`.
+- **Webull:** double-click **`Connect Webull.cmd`**. It signs in through Webull's official Cloud MCP
+  (`https://api.webull.com/mcp`, OAuth with your Webull login and trading password). On Webull's page, tick
+  your account and the read-only capabilities. The integration refuses to call any order tool, even if you
+  grant trading. Tokens are saved in `state\webull\webull_oauth.json`.
+
 ## Updating
 
 The code lives at https://github.com/MattYongqing/ai-trading.

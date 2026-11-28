@@ -235,6 +235,18 @@ def cmd_robinhood(s, args):
     print("\nMode:", "LIVE (real orders)" if (s.robinhood.live_orders and not s.dry_run) else "SHADOW (plans + simulates, places nothing)")
 
 
+def cmd_webull(s, args):
+    """webull login | check: connect Webull (view-only) for the dashboard's All accounts tab."""
+    from . import webull
+    if args.action == "login":
+        m = webull.WebullMCP(interactive=True)
+        tools = m.tools()
+        print(f"Connected to Webull ({len(tools)} tools). Tokens saved in {m.storage.path}")
+        print("Next: python -m trader webull check")
+        return
+    webull.check(verbose=args.raw)
+
+
 def cmd_dashboard(s, args):
     import uvicorn
     from .dashboard.app import create_app
@@ -272,6 +284,9 @@ def main(argv=None):
     rh = sub.add_parser("robinhood", help="connect / inspect the Robinhood Agentic account")
     rh.add_argument("action", choices=["login", "check"])
     rh.add_argument("--raw", action="store_true", help="also print raw replies")
+    wb = sub.add_parser("webull", help="connect / inspect Webull (view-only)")
+    wb.add_argument("action", choices=["login", "check"])
+    wb.add_argument("--raw", action="store_true", help="also print raw replies")
     d = sub.add_parser("dashboard", help="web dashboard")
     d.add_argument("--host", default="0.0.0.0")
     d.add_argument("--port", type=int, default=8088)
@@ -281,7 +296,7 @@ def main(argv=None):
     {"run": cmd_run, "status": cmd_status, "backtest": cmd_backtest, "kill": cmd_kill,
      "resume": cmd_resume, "report": cmd_report, "daemon": cmd_daemon,
      "dashboard": cmd_dashboard, "walkforward": cmd_walkforward,
-     "robinhood": cmd_robinhood}[args.cmd](s, args)
+     "robinhood": cmd_robinhood, "webull": cmd_webull}[args.cmd](s, args)
 
 
 if __name__ == "__main__":

@@ -618,3 +618,77 @@ def test_config_robinhood_section_roundtrip(tmp_path):
     raw["robinhood"]["max_day_usd"] = 100   # below per-order cap
     with pytest.raises(ValueError):
         save_config(raw, cfg)
+
+
+# ---------- Webull (view-only) + merged holdings ----------
+
+class FakeWebull:
+    def __init__(self):
+        self.calls = []
+        self._t = {"get_account_list": {"input_schema": {"properties": {}}},
+                   "get_account_balance": {"input_schema": {"properties": {"account_id": {"type": "string"}}}},
+                   "get_account_positions": {"input_schema": {"properties": {"account_id": {"type": "string"}}}},
+                   "place_stock_order": {"input_schema": {"properties": {}}}}
+
+    def tools(self):
+        return self._t
+
+    def call(self, tool, args=None):
+        from trader.webull import NEVER_CALL
+        assert not any(w in tool for w in NEVER_CALL)
+        self.calls.append(tool)
+        return {"accounts": [{"account_id": "WB998877", "account_type": "individual_cash"}]}
+
+    def call_many(self, pairs):
+        out = []
+        for tool, args in pairs:
+            self.calls.append((tool, args))
+            if tool == "get_account_balance":
+                out.append({"total_asset": "612.40", "cash_balance": "102.40"})
+            else:
+                out.append({"holdings": [{"symbol": "SOFI", "quantity": "30", "last_price": "12", "cost_price": "10"},
+                                         {"symbol": "QQQ", "quantity": "0.5", "market_value": "300", "cost_price": "500"}]})
+        return out
+
+
+def test_webull_parses_accounts_and_never_calls_trading_tools():
+    from trader.webull import WebullView
+    fake = FakeWebull()
+    accts = WebullView(fake).all_accounts()
+    a = accts[0]
+    assert a["broker"] == "webull" and a["last4"] == "8877" and a["total"] == 612.40 and a["cash"] == 102.40
+    assert {p["symbol"] for p in a["positions"]} == {"SOFI", "QQQ"}
+    sofi = next(p for p in a["positions"] if p["symbol"] == "SOFI")
+    assert sofi["value"] == 360 and sofi["pl"] == 60
+    assert ("get_account_positions", {"account_id": "WB998877"}) in fake.calls
+    assert not any("place" in str(c) for c in fake.calls)
+
+
+def test_webull_client_refuses_trading_tools(tmp_path):
+    from trader.webull import WebullMCP
+    m = WebullMCP(state_dir=tmp_path)
+    with pytest.raises(PermissionError):
+        m.call("place_stock_order", {"symbol": "SPY"})
+    with pytest.raises(PermissionError):
+        m.call_many([("cancel_order", {})])
+
+
+def test_all_holdings_merges_brokers(monkeypatch):
+    from trader import holdings
+    rh = [{"broker": "robinhood", "last4": "8040", "label": "MCP", "total": 900.0, "cash": 768.0, "equities": 132.0,
+           "crypto": 0.0, "options": 0.0, "day_pl": 1.0, "pl": 5.0, "bot": True,
+           "positions": [{"symbol": "QQQ", "qty": 0.08, "value": 52.7, "cost": 60.0, "day_pl": 0.5, "day_pct": 0.01}]}]
+    wb = [{"broker": "webull", "last4": "8877", "label": "Webull", "total": 612.4, "cash": 102.4, "equities": 510.0,
+           "crypto": 0.0, "options": 0.0, "day_pl": 2.0, "pl": 10.0, "bot": False,
+           "positions": [{"symbol": "QQQ", "qty": 0.5, "value": 300.0, "cost": 250.0, "day_pl": 1.0, "day_pct": 0.01}]}]
+    monkeypatch.setattr(holdings, "sources", lambda: {"robinhood": True, "webull": True})
+    monkeypatch.setattr(holdings, "_robinhood_accounts", lambda: rh)
+    monkeypatch.setattr(holdings, "_webull_accounts", lambda: wb)
+    d = holdings.all_holdings()
+    assert d["totals"]["total"] == pytest.approx(1512.4) and len(d["accounts"]) == 2
+    q = d["combined"][0]
+    assert q["symbol"] == "QQQ" and q["value"] == pytest.approx(352.7) and q["accounts"] == ["RH …8040", "WB …8877"]
+    # one broker failing doesn't hide the other
+    monkeypatch.setattr(holdings, "_webull_accounts", lambda: (_ for _ in ()).throw(RuntimeError("token expired")))
+    d2 = holdings.all_holdings()
+    assert len(d2["accounts"]) == 1 and "webull" in d2["errors"]

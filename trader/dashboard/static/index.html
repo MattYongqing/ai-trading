@@ -259,7 +259,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 
   <!-- ALL ROBINHOOD ACCOUNTS (read-only) -->
   <section id="tab-accounts" class="hidden">
-    <div class="banner warn" style="display:block;background:var(--accent-bg);color:var(--accent)">👀 View only: these are all your Robinhood accounts. The bot can only trade in the account marked 🤖; everything else is read-only to it.</div>
+    <div class="banner warn" style="display:block;background:var(--accent-bg);color:var(--accent)">👀 View only: all your connected brokerage accounts (Robinhood and Webull). The bot can only trade in the Robinhood account marked 🤖; everything else is read-only.</div>
     <div class="grid g4" id="aaKpis"></div>
     <div class="grid g2" style="margin-top:18px">
       <div class="card">
@@ -530,6 +530,8 @@ async function loadAllAccounts(refresh=false){
 $("#aaRefresh").onclick = () => loadAllAccounts(true);
 document.querySelectorAll("#aaSort button").forEach(b => b.onclick = () => {
   aaSort = b.dataset.k; document.querySelectorAll("#aaSort button").forEach(x=>x.classList.toggle("on", x===b)); renderAllAccounts(); });
+const brokerChip = a => a.broker==="webull" ? '<span class="pill" style="padding:1px 8px;font-size:12px;background:#e8f1ff;color:#1a56db">Webull</span>'
+  : '<span class="pill" style="padding:1px 8px;font-size:12px;background:#e6f6ee;color:#0f9d58">Robinhood</span>';
 const ACCT_COLORS = ["#2563eb","#0f9d58","#f59e0b","#db2777","#7c3aed","#0891b2","#ea580c","#65a30d"];
 function renderAllAccounts(){
   if(!AA) return;
@@ -541,11 +543,15 @@ function renderAllAccounts(){
     kpi("📅", "Today", `${T.day_pl>0?"▲ ":T.day_pl<0?"▼ ":""}${fmt$(Math.abs(T.day_pl),0)}`, "change in stock values since the last close", cls(T.day_pl)) +
     kpi("📈", "Open profit/loss", fmt$(T.pl,0), "stocks, compared with what you paid", cls(T.pl)) +
     kpi(margin?"⚠️":"💵", margin?"Cash (margin used)":"Cash", fmt$(T.cash,0), margin?"negative = borrowed on margin":`crypto ${fmt$(T.crypto,0)} · options ${fmt$(T.options,0)}`, margin?"down":"");
-  $("#aaAsof").textContent = "From Robinhood at " + new Date(AA.asof).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"}) + " · refreshes every 5 minutes";
+  const srcs = Object.entries(AA.sources||{}).filter(([k,v])=>v).map(([k])=>k==="webull"?"Webull":"Robinhood").join(" + ") || "—";
+  const errs = Object.entries(AA.errors||{}).map(([k,v])=>`${k}: ${v}`).join(" · ");
+  $("#aaAsof").innerHTML = `From ${srcs} at ` + new Date(AA.asof).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"}) + " · refreshes every 5 minutes"
+    + (AA.sources && !AA.sources.webull ? ' · <span class="muted">Webull not connected (double-click "Connect Webull.cmd")</span>' : "")
+    + (errs ? `<br><span class="down">⚠️ ${esc(errs)}</span>` : "");
   const pos = accts.filter(a=>a.total>0), tot = pos.reduce((x,a)=>x+a.total,0) || 1;
   $("#aaStack").innerHTML = pos.map((a,i)=>`<div style="width:${a.total/tot*100}%;background:${ACCT_COLORS[i%ACCT_COLORS.length]}" title="${esc(a.label)} …${a.last4}: ${fmt$(a.total,0)}">${a.total/tot>.09?fmtP(a.total/tot,0,false):""}</div>`).join("");
   $("#aaAcctLegend").innerHTML = accts.map((a,i)=>`<div class="check"><span class="sw" style="width:14px;height:14px;border-radius:4px;background:${a.total>0?ACCT_COLORS[pos.indexOf(a)%ACCT_COLORS.length]:"var(--line)"}"></span>
-    <span style="flex:1"><b>${esc(a.label)}</b> <span class="muted">…${a.last4} · ${esc(a.management)}${a.type?` · ${esc(a.type.replace("_"," "))}`:""}</span> ${a.bot?'<span class="pill turbo" style="padding:1px 8px;font-size:12px">🤖 bot trades here</span>':""}</span>
+    <span style="flex:1">${brokerChip(a)} <b>${esc(a.label)}</b> <span class="muted">…${a.last4} · ${esc(a.management)}${a.type?` · ${esc(a.type.replace("_"," "))}`:""}</span> ${a.bot?'<span class="pill turbo" style="padding:1px 8px;font-size:12px">🤖 bot trades here</span>':""}</span>
     <b class="num">${fmt$(a.total,0)}</b></div>`).join("");
   const top = AA.combined.slice(0, 9), rest = AA.combined.slice(9).reduce((x,c)=>x+c.value,0);
   const items = top.map((c,i)=>({k:c.symbol, v:c.value, c:PALETTE[i%PALETTE.length]})); if(rest>0) items.push({k:"Other", v:rest, c:css("--cashc")});
@@ -558,11 +564,11 @@ function renderAllAccounts(){
     <td class="l" style="min-width:140px"><div class="wbar" style="margin:4px 0"><i style="width:${Math.min(1,c.value/all)*100}%;background:var(--accent)"></i></div><span class="muted" style="font-size:12px">${fmtP(c.value/all,1,false)}</span></td>
     <td class="num ${cls(c.pl)}">${c.pl==null?"—":fmt$(c.pl,0)} <span style="font-size:12px">${c.plpc==null?"":fmtP(c.plpc,1)}</span></td>
     <td class="num ${cls(c.day_pct)}">${c.day_pct==null?"—":fmtP(c.day_pct,2)}</td>
-    <td class="l">${c.accounts.map(x=>`<span class="chip flat">…${x}</span>`).join(" ")}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">No stock positions.</td></tr>';
+    <td class="l">${c.accounts.map(x=>`<span class="chip flat">${esc(x)}</span>`).join(" ")}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">No stock positions.</td></tr>';
   $("#aaAccounts").innerHTML = accts.map((a,i)=>`<details class="card" style="margin-bottom:14px" ${i<2||a.bot?"open":""}>
     <summary style="cursor:pointer;list-style:none;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
       <span style="width:14px;height:14px;border-radius:4px;background:${a.total>0?ACCT_COLORS[pos.indexOf(a)%ACCT_COLORS.length]:"var(--line)"}"></span>
-      <b style="font-size:17px">${esc(a.label)}</b><span class="muted">…${a.last4} · ${esc(a.kind||"")} · ${esc(a.management)}</span>
+      ${brokerChip(a)} <b style="font-size:17px">${esc(a.label)}</b><span class="muted">…${a.last4} · ${esc(a.kind||"")} · ${esc(a.management)}</span>
       ${a.bot?'<span class="pill turbo">🤖 Bot account</span>':'<span class="pill">👀 read-only</span>'}
       <span class="spacer"></span>
       <span class="num" style="font-size:20px;font-weight:800">${fmt$(a.total,0)}</span>
@@ -602,7 +608,7 @@ function renderSwitcher(){
 
 function renderHeader(){
   renderSwitcher();
-  $("#accountsTabBtn").classList.toggle("hidden", S.broker !== "robinhood");
+  $("#accountsTabBtn").classList.toggle("hidden", !(S.switcher && (S.switcher.robinhood_connected || S.switcher.webull_connected)));
   $("#marketPill").className = "pill " + (S.clock.is_open ? "ok" : "");
   $("#marketPill").textContent = S.clock.is_open ? "● Market open" : "Market closed";
   $("#liveDot").classList.toggle("off", !S.clock.is_open);

@@ -153,7 +153,8 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
         """Links between the paper (:8088) and Robinhood (:8089) dashboards."""
         st = Path(s.state_dir)
         rh_tokens = st / "robinhood_oauth.json" if s.broker == "robinhood" else st / "robinhood" / "robinhood_oauth.json"
-        return {"current": s.broker, "robinhood_connected": rh_tokens.exists(),
+        from .. import webull
+        return {"current": s.broker, "robinhood_connected": rh_tokens.exists(), "webull_connected": webull.connected(),
                 "paper_port": int(os.environ.get("DASHBOARD_PAPER_PORT", 8088)),
                 "robinhood_port": int(os.environ.get("DASHBOARD_ROBINHOOD_PORT", 8089))}
 
@@ -210,13 +211,13 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
 
     @app.get("/api/all_accounts", dependencies=[Depends(auth)])
     def api_all_accounts(refresh: int = 0):
-        """Robinhood only: every account's holdings (read-only)."""
-        s = settings()
-        if s.broker != "robinhood" or not hasattr(b(), "all_accounts"):
-            raise HTTPException(404, "Only available on the Robinhood dashboard")
+        """Every connected brokerage account (Robinhood + Webull), view-only."""
+        from ..holdings import all_holdings, sources
+        if not any(sources().values()):
+            raise HTTPException(404, "No brokerage connected yet (Connect Robinhood.cmd / Connect Webull.cmd)")
         if refresh:
             cache._d.pop("all_accounts", None)
-        return cache.get("all_accounts", 300, lambda: b().all_accounts())
+        return cache.get("all_accounts", 300, all_holdings)
 
     @app.get("/api/activity", dependencies=[Depends(auth)])
     def api_activity():

@@ -10,3 +10,4 @@ research/*.pkl
 config.robinhood.yaml
 .claude/
 config.webull.yaml
+research/*.csv

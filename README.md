@@ -88,17 +88,19 @@ docker compose logs -f
 
 ## Dashboard
 
-A web page at `http://<server-ip>:8088` showing:
+A web page at `http://<server-ip>:8088`, with a light theme by default and a 🌙 dark toggle:
 
-- **Overview:** equity, today's P/L, account-value chart (1D to all), allocation, and
-  every position with cost, P/L, and current weight compared with target.
-- **Strategy:** the live signal board (each ETF's returns, score, trend filter and the
-  reason it is or isn't held), the risk guards, and a preview of the orders the bot would
-  place right now.
-- **Bot activity:** a log of every run, decision, order, settings change and kill-switch
-  action, plus fills from Alpaca.
-- **Settings:** every parameter with an explanation. You can preview orders or backtest the
-  edited settings before saving. Saved settings apply at the bot's next run; no restart needed.
+- **Overview:** big cards for account value (with a 1-month sparkline), today's gain or loss, a countdown
+  to the next bot run, and a risk gauge showing how far the account is from the kill switch. Below that:
+  an account-value chart (1D–All), a "where your money is" bar (Core / Turbo / T-bills / Cash) with a
+  holdings donut, a card per holding (value, profit/loss, a share-vs-target bar and a 6-month mini chart),
+  and a Turbo check (Nasdaq vs its 200-day trend line, plus gauges for TQQQ size and volatility).
+- **Strategy:** the 3-step rules in plain English, a ranking chart of momentum scores with uptrend and
+  downtrend badges and a 6-month mini chart per ETF, the Turbo detail, a preview of the orders the bot
+  would place right now, and a safety checklist.
+- **Bot activity:** a plain-English timeline ("Bought $16,333 of SPY") with the target mix for each run,
+  plus fills from Alpaca.
+- **Settings** and **Experiments:** every parameter, backtest and walk-forward tests, and saved runs to compare.
 
 The page refreshes every 15 seconds. The dashboard can't place trades itself; it can only
 change settings and turn the kill switch on or off (optionally selling everything).

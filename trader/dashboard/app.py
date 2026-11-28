@@ -128,6 +128,9 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
                            risk=s.risk, state_dir=s.state_dir, market_open=clock["is_open"],
                            data_age_days=age, engage=False)
         peak = max(j.peak_equity(), eq)
+        series = j.equity_series()
+        start_equity = series[0][1] if series else eq
+        last_orders = [o for o in j.recent_orders(50) if runs and o["run_id"] == runs[0]["id"]]
         return {
             "now": datetime.now(NY).isoformat(timespec="seconds"),
             "account": acct, "clock": clock, "positions": positions,
@@ -136,6 +139,7 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             "kill": kill_file(s.state_dir).read_text().strip() if kill_file(s.state_dir).exists() else None,
             "dry_run": s.dry_run, "next_run": next_run(s, clock),
             "last_run": runs[0] if runs else None, "last_rebalance": j.last_rebalance(),
+            "last_orders": last_orders, "start_equity": start_equity, "risk_halt": s.risk.drawdown_halt_pct,
             "peak_equity": peak, "drawdown": eq / peak - 1 if peak else 0,
             "gates": {"can_trade": gate.can_trade, "can_buy": gate.can_buy, "reasons": gate.reasons},
             "signals": signal_table(closes, s.strategy), "signal_asof": closes.index[-1].date().isoformat(),
@@ -157,6 +161,26 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
         return nxt.replace(hour=hh, minute=mm, second=0, microsecond=0).isoformat(timespec="minutes")
 
     # ------------------------------------------------------------------ charts & activity
+    @app.get("/api/history", dependencies=[Depends(auth)])
+    def api_history(days: int = 260):
+        """Recent closes + 200-day average per ETF, for sparklines and trend charts."""
+        s = settings()
+        n = s.strategy.sma_window
+        closes = completed(closes_for(s, max(min_history(s.strategy), turbo_min_history(s.turbo)) + 10))
+        out = {}
+        for sym in closes.columns:
+            px = closes[sym].dropna()
+            sm = px.rolling(n, min_periods=n).mean()
+            tail = px.iloc[-days:]
+            out[sym] = {"t": [int(t.timestamp() * 1000) for t in tail.index],
+                        "close": [round(float(v), 4) for v in tail.values],
+                        "sma": [None if pd.isna(v) else round(float(v), 4) for v in sm.reindex(tail.index).values]}
+        tsym = s.turbo.signal if s.turbo.enabled else None
+        if tsym and tsym in closes:
+            sm = closes[tsym].rolling(s.turbo.sma_window, min_periods=s.turbo.sma_window).mean()
+            out["_turbo_sma"] = [None if pd.isna(v) else round(float(v), 4) for v in sm.reindex(closes[tsym].iloc[-days:].index).values]
+        return {"sma_window": n, "series": out}
+
     @app.get("/api/equity", dependencies=[Depends(auth)])
     def api_equity(period: str = "1M"):
         tf = {"1D": "5Min", "1W": "1H", "1M": "1D", "3M": "1D", "1A": "1D", "all": "1D"}.get(period)

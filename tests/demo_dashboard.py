@@ -15,7 +15,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_trader import FakeBroker, synthetic_closes  # noqa: E402
+from test_trader import FakeBroker, synthetic_closes, with_tqqq  # noqa: E402
 from trader.config import load_settings  # noqa: E402
 from trader.engine import run_once  # noqa: E402
 from trader.journal import Journal  # noqa: E402
@@ -89,17 +89,19 @@ class DemoBroker(FakeBroker):
 def main():
     tmp = Path(tempfile.mkdtemp())
     cfg = tmp / "config.yaml"
-    cfg.write_text((Path(__file__).resolve().parent.parent / "config.example.yaml").read_text())
+    cfg.write_text((Path(__file__).resolve().parent.parent / "config.example.yaml").read_text()
+                   .replace("  enabled: false", "  enabled: true"))
     os.environ["TRADER_STATE_DIR"] = str(tmp / "state")
     os.environ.setdefault("DASHBOARD_PASSWORD", "demo")
 
     today = pd.Timestamp.now().normalize()
     closes = synthetic_closes(days=3000, seed=11, end=today - pd.offsets.BDay(1),
                               trends={"QQQ": 0.0009, "GLD": 0.0007, "SPY": 0.0006, "TLT": -0.0002})
+    closes = with_tqqq(closes)
     broker = DemoBroker(closes)
     s = load_settings(cfg)
     j = Journal(s.state_dir)
-    run_once(s, broker, j, today=today - pd.Timedelta(days=7))
+    run_once(s, broker, j, today=today - pd.Timedelta(days=40))
     run_once(s, broker, j, today=today - pd.Timedelta(days=6))
     j.log_run("config", 100_400, False, None, ["Settings changed from dashboard:", "strategy.rebalance: monthly → weekly"])
 

@@ -10,8 +10,8 @@ import pandas as pd
 from . import notify
 from .config import Settings
 from .journal import Journal
-from .risk import Order, check_gates, plan_orders
-from .strategy import is_rebalance_day, min_history, target_weights
+from .risk import Order, check_gates, plan_orders, plan_turbo
+from .strategy import combine, is_rebalance_day, min_history, target_weights, turbo_fraction, turbo_min_history
 
 log = logging.getLogger(__name__)
 
@@ -39,8 +39,10 @@ def run_once(s: Settings, broker, journal: Journal, today: pd.Timestamp | None =
         _finish(s, journal, kind, res)
         return res
 
-    symbols = s.strategy.universe + [s.strategy.safe_asset]
-    closes = broker.daily_closes(symbols, min_history(s.strategy) + 5)
+    tb = s.turbo
+    symbols = list(dict.fromkeys(s.strategy.universe + [s.strategy.safe_asset] + ([tb.signal, tb.trade] if tb.enabled else [])))
+    need = max(min_history(s.strategy), turbo_min_history(tb) if tb.enabled else 0)
+    closes = broker.daily_closes(symbols, need + 5)
     closes = closes[closes.index < today]  # signals use completed days only
     age = (today - closes.index[-1]).days if len(closes) else 999
 
@@ -53,17 +55,37 @@ def run_once(s: Settings, broker, journal: Journal, today: pd.Timestamp | None =
 
     last = journal.last_rebalance()
     due = force_rebalance or is_rebalance_day(today, pd.Timestamp(last) if last else None, s.strategy.rebalance)
-    res.targets = target_weights(closes, s.strategy)
-    if not due:
+    core = target_weights(closes, s.strategy)
+    frac = 0.0
+    if tb.enabled:
+        f = turbo_fraction(closes, tb).iloc[-1]
+        if pd.isna(f):
+            res.notes.append(f"Not enough {tb.trade}/{tb.signal} history for turbo; turbo sleeve stays in {s.strategy.safe_asset}.")
+            f = 0.0
+        frac = float(f)
+        res.notes.append(f"Turbo: {tb.signal} {'above' if frac > 0 else 'below'} its {tb.sma_window}-day average; "
+                         f"{tb.trade} target {frac:.0%} of the sleeve = {frac * tb.allocation:.0%} of the account.")
+    res.targets = combine(core, frac, tb, s.strategy.safe_asset)
+    exempt = (tb.trade,) if tb.enabled else ()
+
+    if due:
+        res.orders = plan_orders(target=res.targets, positions=snap.positions, equity=snap.equity, cash=snap.cash,
+                                 risk=s.risk, safe_asset=s.strategy.safe_asset, can_buy=gate.can_buy, exempt=exempt)
+        res.rebalanced = True
+    elif tb.enabled:
+        res.orders = plan_turbo(trade=tb.trade, want_weight=frac * tb.allocation, positions=snap.positions,
+                                equity=snap.equity, cash=snap.cash, risk=s.risk, safe_asset=s.strategy.safe_asset,
+                                sleeve=tb.allocation, min_change=tb.min_change, can_buy=gate.can_buy)
+        res.notes.append(f"Core: not a rebalance day ({s.strategy.rebalance}); holding."
+                         + ("" if res.orders else f" Turbo within its {tb.min_change:.0%} band; no change."))
+    else:
         res.notes.append(f"Not a rebalance day ({s.strategy.rebalance}); holding.")
         _finish(s, journal, kind, res)
         return res
 
-    res.orders = plan_orders(target=res.targets, positions=snap.positions, equity=snap.equity, cash=snap.cash,
-                             risk=s.risk, safe_asset=s.strategy.safe_asset, can_buy=gate.can_buy)
-    res.rebalanced = True
     if not res.orders:
-        res.notes.append("Portfolio already on target; no orders.")
+        if due:
+            res.notes.append("Portfolio already on target; no orders.")
         _finish(s, journal, kind, res)
         return res
 

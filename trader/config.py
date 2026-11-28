@@ -45,6 +45,25 @@ class RiskConfig:
 
 
 @dataclass
+class TurboConfig:
+    """Optional leveraged sleeve: part of the account in a 3x ETF, sized by volatility.
+
+    Each day: if `signal` closes above its sma_window-day average, hold `trade` sized so the
+    sleeve targets `vol_target` annual volatility (never more than 100% of the sleeve).
+    Otherwise the sleeve sits in the safe asset (T-bills). Trades only when the target
+    moves by more than `min_change` of the sleeve, to avoid daily churn.
+    """
+    enabled: bool = False
+    allocation: float = 0.50     # share of the account in the turbo sleeve (rest = core rotation)
+    signal: str = "QQQ"          # trend is judged on this (unleveraged) ETF
+    trade: str = "TQQQ"          # what the sleeve actually holds (3x Nasdaq-100)
+    sma_window: int = 200
+    vol_target: float = 0.30     # annual volatility the sleeve aims for
+    vol_window: int = 20         # days of TQQQ returns used to measure volatility
+    min_change: float = 0.10     # trade only if the sleeve's target moves by 10% of the sleeve or more
+
+
+@dataclass
 class ScheduleConfig:
     run_time: str = "15:45"              # America/New_York, trading days only
     report_day: str = "fri"              # weekly Telegram report after the run
@@ -54,6 +73,7 @@ class ScheduleConfig:
 class Settings:
     strategy: StrategyConfig = field(default_factory=StrategyConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
+    turbo: TurboConfig = field(default_factory=TurboConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     data_feed: str = "sip"               # free plan allows SIP history older than 15 min
     dry_run: bool = False                # compute orders, never submit
@@ -80,12 +100,13 @@ def _fill(cls, data: dict | None):
 def parse_raw(raw: dict | None) -> Settings:
     """Build + validate Settings from a config.yaml-shaped dict (no secrets, no disk)."""
     raw = raw or {}
-    unknown = set(raw) - {"strategy", "risk", "schedule", "data_feed", "dry_run", "state_dir"}
+    unknown = set(raw) - {"strategy", "risk", "turbo", "schedule", "data_feed", "dry_run", "state_dir"}
     if unknown:
         raise ValueError(f"Unknown top-level keys: {sorted(unknown)}")
     s = Settings(
         strategy=_fill(StrategyConfig, raw.get("strategy")),
         risk=_fill(RiskConfig, raw.get("risk")),
+        turbo=_fill(TurboConfig, raw.get("turbo")),
         schedule=_fill(ScheduleConfig, raw.get("schedule")),
     )
     s.data_feed = raw.get("data_feed", s.data_feed)
@@ -124,14 +145,15 @@ def to_dict(s: Settings) -> dict:
     """The editable part of Settings, shaped like config.yaml."""
     return {
         "dry_run": s.dry_run, "data_feed": s.data_feed,
-        "strategy": asdict(s.strategy), "risk": asdict(s.risk), "schedule": asdict(s.schedule),
+        "strategy": asdict(s.strategy), "risk": asdict(s.risk), "turbo": asdict(s.turbo),
+        "schedule": asdict(s.schedule),
     }
 
 
 def coerce(raw: dict) -> dict:
     """Fix types coming from a web form (numbers as strings, symbol lists, etc.)."""
     out = {"dry_run": bool(raw.get("dry_run", False)), "data_feed": str(raw.get("data_feed", "sip"))}
-    types = {"strategy": StrategyConfig, "risk": RiskConfig, "schedule": ScheduleConfig}
+    types = {"strategy": StrategyConfig, "risk": RiskConfig, "turbo": TurboConfig, "schedule": ScheduleConfig}
     for sect, cls in types.items():
         defaults, given, sec = asdict(cls()), raw.get(sect) or {}, {}
         for k, v in given.items():
@@ -151,6 +173,10 @@ def coerce(raw: dict) -> dict:
                 sec[k] = str(v).strip()
         if sect == "strategy" and "safe_asset" in sec:
             sec["safe_asset"] = sec["safe_asset"].upper()
+        if sect == "turbo":
+            for k in ("signal", "trade"):
+                if k in sec:
+                    sec[k] = sec[k].upper()
         out[sect] = sec
     if out["data_feed"] not in ("sip", "iex"):
         raise ValueError("data_feed must be sip or iex")
@@ -203,6 +229,15 @@ def validate(s: Settings) -> None:
             raise ValueError(f"risk.{name} must be between 0 and 1")
     if r.max_orders_per_run < 1 or r.min_trade_usd < 0 or r.max_data_age_days < 1:
         raise ValueError("max_orders_per_run and max_data_age_days must be >= 1, min_trade_usd >= 0")
+    t = s.turbo
+    if not 0 < t.allocation <= 1:
+        raise ValueError("turbo.allocation must be between 0 and 1 (e.g. 0.5 = half the account)")
+    if not 0.05 <= t.vol_target <= 1.5 or not 5 <= t.vol_window <= 260 or not 20 <= t.sma_window <= 400:
+        raise ValueError("turbo: vol_target 0.05-1.5, vol_window 5-260, sma_window 20-400")
+    if not 0 <= t.min_change <= 1:
+        raise ValueError("turbo.min_change must be between 0 and 1")
+    if t.trade in st.universe or t.trade == st.safe_asset:
+        raise ValueError("turbo.trade must not also be in the core universe or be the safe asset")
     if s.schedule.report_day.lower()[:3] not in ("mon", "tue", "wed", "thu", "fri"):
         raise ValueError("schedule.report_day must be a weekday (mon..fri)")
 
@@ -214,4 +249,8 @@ def settings_label(cfg: dict) -> str:
           else f"price>{st.get('sma_window')}d")
     sizing = "risk-sized" if st.get("weighting") == "inverse_vol" else "equal"
     hurdle = "beat T-bills" if st.get("abs_momentum") == "safe_asset" else ">0"
-    return f"top {st.get('top_n')} · {st.get('rebalance')} · {tf} · {sizing} · {hurdle}"
+    label = f"top {st.get('top_n')} · {st.get('rebalance')} · {tf} · {sizing} · {hurdle}"
+    tb = cfg.get("turbo", {})
+    if tb.get("enabled"):
+        label += f" + {int(round(tb.get('allocation', 0) * 100))}% turbo {tb.get('trade')} (vol {int(round(tb.get('vol_target', 0) * 100))}%)"
+    return label

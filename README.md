@@ -24,6 +24,23 @@ Two more options, both off by default. Test them with the walk-forward test befo
 - `strategy.abs_momentum: safe_asset` requires an ETF's score to beat T-bills (BIL's own score), not
   just be positive. This is Gary Antonacci's original dual-momentum rule.
 
+### Core + Turbo (optional, bold)
+
+Set `turbo.enabled: true` (or use the dashboard's Settings tab) to split the account:
+
+- **Core** (1 − `allocation`): the rotation strategy above, rebalanced monthly.
+- **Turbo** (`allocation`, default 50%): TQQQ (3x Nasdaq-100) while QQQ is above its 200-day average,
+  sized each day so the sleeve targets about 30% annual volatility. It holds less when markets are
+  turbulent and nothing when the trend is down; the idle part sits in T-bills (BIL). It resizes only when
+  the target moves by 10% of the sleeve or more. TQQQ is exempt from the 40% per-position cap (the sleeve
+  size is its cap).
+
+Research (`research/bold.py`, simulated back to 1986 and checked against real TQQQ) found that this
+volatility-sized version lost about 22–25% in each of the dot-com crash, 2008, COVID and 2022, against
+50–85% for "hold TQQQ above the 200-day average". A 50/50 Core + Turbo split returned about 15.6% a year
+since 2006 with a 32% worst drop. Expect much bigger swings than the core alone. Leveraged ETFs can lose
+most of their value in a fast crash.
+
 Signals use completed daily closes only (never today's partial bar). This is a
 well-known textbook approach, chosen because it is simple and easy to check. It is
 **not** a proven edge. Backtest it on real data before trusting it with anything.

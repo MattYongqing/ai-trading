@@ -62,7 +62,8 @@ def cmd_backtest(s, args):
     else:
         start = pd.Timestamp(args.start)
         days = (pd.Timestamp.now() - start).days + 400  # extra year+ of warm-up for the 200-day average
-        symbols = sorted(set(s.strategy.universe + [s.strategy.safe_asset, args.benchmark]))
+        extra = [s.turbo.signal, s.turbo.trade] if s.turbo.enabled else []
+        symbols = sorted(set(s.strategy.universe + [s.strategy.safe_asset, args.benchmark] + extra))
         closes = _broker(s).daily_closes(symbols, int(days / 1.6))
     r = run_backtest(closes, s, cost_bps=args.cost_bps, benchmark=args.benchmark,
                      start=None if args.csv else args.start)
@@ -83,7 +84,8 @@ def _log_experiment(s, kind, inputs, stats):
 
 def _history(s, start: str, benchmark: str = "SPY") -> pd.DataFrame:
     days = (pd.Timestamp.now() - pd.Timestamp(start)).days + 400
-    symbols = sorted(set(s.strategy.universe + [s.strategy.safe_asset, benchmark]))
+    extra = [s.turbo.signal, s.turbo.trade] if s.turbo.enabled else []
+    symbols = sorted(set(s.strategy.universe + [s.strategy.safe_asset, benchmark] + extra))
     return _broker(s).daily_closes(symbols, int(days / 1.6))
 
 

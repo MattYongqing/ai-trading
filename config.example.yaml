@@ -9,7 +9,17 @@ strategy:
   top_n: 3
   lookbacks: [21, 63, 126]   # trading days: ~1, 3, 6 months
   sma_window: 200
-  rebalance: weekly          # daily | weekly | monthly
+  rebalance: monthly          # daily | weekly | monthly
+
+turbo:                       # optional leveraged sleeve (see README "Core + Turbo")
+  enabled: false
+  allocation: 0.50           # share of the account in the turbo sleeve
+  signal: QQQ                # trend judged on this ETF
+  trade: TQQQ                # 3x Nasdaq-100 ETF held while the trend is up
+  sma_window: 200
+  vol_target: 0.30           # sleeve shrinks when markets get turbulent
+  vol_window: 20
+  min_change: 0.10           # resize only when target moves by 10% of the sleeve
 
 risk:
   cash_buffer_pct: 0.02

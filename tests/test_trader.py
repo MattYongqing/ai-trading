@@ -397,3 +397,90 @@ def test_experiment_log_via_dashboard(tmp_path, monkeypatch):
     assert c.post(f"/api/experiments/{bt['experiment_id']}/delete", json={}, auth=a, headers=h).status_code == 200
     assert c.get("/api/experiments", auth=a).json()["experiments"] == []
     assert c.post("/api/experiments/999/delete", json={}, auth=a, headers=h).status_code == 404
+
+
+# ---------- turbo sleeve ----------
+
+def with_tqqq(closes):
+    c = closes.copy()
+    r = c["QQQ"].pct_change().fillna(0)
+    c["TQQQ"] = 50 * (1 + 3 * r).cumprod()
+    return c
+
+
+def turbo_settings(tmp_path, **kw):
+    s = settings(tmp_path)
+    s.turbo.enabled = True
+    for k, v in kw.items():
+        setattr(s.turbo, k, v)
+    return s
+
+
+def test_turbo_fraction_on_off_and_vol_sizing():
+    from trader.config import TurboConfig
+    from trader.strategy import turbo_fraction
+    up = with_tqqq(synthetic_closes(trends={"QQQ": 0.002}))
+    down = with_tqqq(synthetic_closes(trends={"QQQ": -0.002}))
+    t = TurboConfig(enabled=True)
+    f_up, f_down = turbo_fraction(up, t).iloc[-1], turbo_fraction(down, t).iloc[-1]
+    assert 0 < f_up <= 1 and f_down == 0
+    calm = TurboConfig(enabled=True, vol_target=0.05)   # tiny target -> small position
+    assert turbo_fraction(up, calm).iloc[-1] < f_up
+
+
+def test_combine_scales_core_and_parks_idle_turbo_in_tbills():
+    from trader.config import TurboConfig
+    from trader.strategy import combine
+    t = TurboConfig(enabled=True, allocation=0.5)
+    w = combine({"SPY": 1 / 3, "GLD": 1 / 3, "QQQ": 1 / 3}, 0.6, t, "BIL")
+    assert w["TQQQ"] == pytest.approx(0.30) and w["BIL"] == pytest.approx(0.20)
+    assert w["SPY"] == pytest.approx(1 / 6) and sum(w.values()) == pytest.approx(1.0)
+    assert combine({"SPY": 1.0}, 0.6, TurboConfig(enabled=False), "BIL") == {"SPY": 1.0}
+
+
+def test_turbo_exempt_from_position_cap():
+    w = cap_weights({"TQQQ": 0.5, "SPY": 0.5}, RiskConfig(max_position_pct=0.4), "BIL", exempt=("TQQQ",))
+    assert w["TQQQ"] == 0.5 and w["SPY"] == pytest.approx(0.4) and w["BIL"] == pytest.approx(0.1)
+
+
+def test_plan_turbo_swaps_with_tbills_and_respects_band():
+    from trader.risk import plan_turbo
+    kw = dict(trade="TQQQ", equity=100_000, risk=RiskConfig(), safe_asset="BIL", sleeve=0.5, min_change=0.10)
+    # want 40% of account in TQQQ, have 10%: sell T-bills to fund the buy
+    o = plan_turbo(want_weight=0.40, positions={"TQQQ": 10_000, "BIL": 40_000}, cash=2_000, **kw)
+    assert [x.side + x.symbol for x in o] == ["sellBIL", "buyTQQQ"] and o[1].notional == pytest.approx(29_200, abs=1)
+    # trend turns off: sell all TQQQ, park proceeds in T-bills
+    o = plan_turbo(want_weight=0.0, positions={"TQQQ": 40_000, "BIL": 8_000}, cash=2_000, **kw)
+    assert o[0].close_all and o[1].symbol == "BIL" and o[1].side == "buy"
+    # small change inside the 10%-of-sleeve band (= $5,000): no trade
+    assert plan_turbo(want_weight=0.43, positions={"TQQQ": 40_000, "BIL": 8_000}, cash=2_000, **kw) == []
+    # daily-loss pause blocks turbo buys
+    assert plan_turbo(want_weight=0.40, positions={"TQQQ": 10_000, "BIL": 40_000}, cash=2_000, can_buy=False, **kw) == []
+
+
+def test_engine_turbo_first_run_and_midmonth_resize(tmp_path):
+    closes = with_tqqq(synthetic_closes(trends={"QQQ": 0.002, "GLD": 0.0015, "SPY": 0.001}))
+    s = turbo_settings(tmp_path)
+    s.strategy.rebalance = "monthly"
+    b = FakeBroker(closes)
+    res = run_once(s, b, Journal(tmp_path), today=pd.Timestamp("2026-11-03"))
+    assert res.rebalanced and "TQQQ" in res.targets
+    assert sum(res.targets.values()) == pytest.approx(1.0)
+    assert any(o.symbol == "TQQQ" and o.side == "buy" for o in b.submitted)
+    # later in the month, trend breaks -> turbo sells TQQQ even though the core doesn't rebalance
+    down = closes.copy()
+    down.loc[down.index[-15:], "QQQ"] *= np.linspace(0.95, 0.5, 15)
+    b2 = FakeBroker(down, positions={"TQQQ": 30_000, "BIL": 18_000, "SPY": 16_000, "GLD": 16_000, "QQQ": 16_000}, cash=4_000)
+    res2 = run_once(s, b2, Journal(tmp_path), today=pd.Timestamp("2026-11-20"))
+    assert not res2.rebalanced
+    assert [o.symbol for o in b2.submitted][:1] == ["TQQQ"] and b2.submitted[0].side == "sell"
+
+
+def test_backtest_with_turbo(tmp_path):
+    closes = with_tqqq(synthetic_closes(days=1500, seed=4, trends={"QQQ": 0.0008}))
+    s0 = settings(tmp_path); s0.strategy.rebalance = "monthly"
+    s1 = turbo_settings(tmp_path); s1.strategy.rebalance = "monthly"
+    r0, r1 = run_backtest(closes, s0), run_backtest(closes, s1)
+    assert r1.weights["TQQQ"].max() <= 0.5 * 0.98 + 0.03   # sleeve cap (plus a little drift)
+    assert (r1.weights.sum(axis=1) <= 1 + 1e-9).all()
+    assert r1.stats["volatility"] > r0.stats["volatility"]  # leverage adds risk

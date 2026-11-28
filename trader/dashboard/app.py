@@ -23,7 +23,7 @@ from ..backtest import run_backtest
 from ..config import Settings, coerce, load_settings, parse_raw, save_config, settings_label, to_dict
 from ..journal import Journal
 from ..risk import check_gates, kill_file, plan_orders
-from ..strategy import min_history, signal_table, target_weights
+from ..strategy import combine, min_history, signal_table, target_weights, turbo_fraction, turbo_min_history, turbo_status
 
 NY = ZoneInfo("America/New_York")
 STATIC = Path(__file__).parent / "static"
@@ -78,7 +78,8 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
         return state["broker"]
 
     def closes_for(s: Settings, days: int, ttl: int = 900) -> pd.DataFrame:
-        syms = tuple(sorted(set(s.strategy.universe + [s.strategy.safe_asset, "SPY"])))
+        extra = [s.turbo.signal, s.turbo.trade] if s.turbo.enabled else []
+        syms = tuple(sorted(set(s.strategy.universe + [s.strategy.safe_asset, "SPY"] + extra)))
         return cache.get(("closes", syms, days, s.data_feed), ttl, lambda: b().daily_closes(list(syms), days))
 
     def completed(closes: pd.DataFrame) -> pd.DataFrame:
@@ -115,8 +116,14 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
                                   "intraday_pl": 0, "change_today": None, "cost_basis": 0})
         positions.sort(key=lambda p: -(p["market_value"] or 0))
 
-        closes = completed(closes_for(s, min_history(s.strategy) + 10))
+        closes = completed(closes_for(s, max(min_history(s.strategy), turbo_min_history(s.turbo)) + 10))
         age = (pd.Timestamp.now(tz=NY).tz_localize(None).normalize() - closes.index[-1]).days
+        turbo = None
+        if s.turbo.enabled:
+            try:
+                turbo = turbo_status(closes, s.turbo)
+            except Exception as e:  # missing history etc. shouldn't break the page
+                turbo = {"error": str(e)}
         gate = check_gates(equity=eq, last_equity=acct["last_equity"], peak_equity=j.peak_equity(),
                            risk=s.risk, state_dir=s.state_dir, market_open=clock["is_open"],
                            data_age_days=age, engage=False)
@@ -132,7 +139,7 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             "peak_equity": peak, "drawdown": eq / peak - 1 if peak else 0,
             "gates": {"can_trade": gate.can_trade, "can_buy": gate.can_buy, "reasons": gate.reasons},
             "signals": signal_table(closes, s.strategy), "signal_asof": closes.index[-1].date().isoformat(),
-            "strategy": to_dict(s)["strategy"],
+            "strategy": to_dict(s)["strategy"], "turbo_cfg": to_dict(s)["turbo"], "turbo": turbo,
         }
 
     def next_run(s: Settings, clock: dict) -> str:
@@ -194,13 +201,18 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
         s = with_overrides(settings(), body.get("config"))
         acct, j = b().account(), Journal(s.state_dir)
         positions = {p["symbol"]: p["market_value"] for p in b().positions_detail()}
-        closes = completed(closes_for(s, min_history(s.strategy) + 10))
-        targets = target_weights(closes, s.strategy)
+        closes = completed(closes_for(s, max(min_history(s.strategy), turbo_min_history(s.turbo)) + 10))
+        frac = 0.0
+        if s.turbo.enabled:
+            f = turbo_fraction(closes, s.turbo).iloc[-1]
+            frac = 0.0 if pd.isna(f) else float(f)
+        targets = combine(target_weights(closes, s.strategy), frac, s.turbo, s.strategy.safe_asset)
         age = (pd.Timestamp.now(tz=NY).tz_localize(None).normalize() - closes.index[-1]).days
         gate = check_gates(equity=acct["equity"], last_equity=acct["last_equity"], peak_equity=j.peak_equity(),
                            risk=s.risk, state_dir=s.state_dir, market_open=True, data_age_days=age, engage=False)
         orders = plan_orders(target=targets, positions=positions, equity=acct["equity"], cash=acct["cash"],
-                             risk=s.risk, safe_asset=s.strategy.safe_asset, can_buy=gate.can_buy)
+                             risk=s.risk, safe_asset=s.strategy.safe_asset, can_buy=gate.can_buy,
+                             exempt=(s.turbo.trade,) if s.turbo.enabled else ())
         return {"targets": targets, "orders": [o.__dict__ for o in orders], "gates": gate.reasons,
                 "signals": signal_table(closes, s.strategy)}
 

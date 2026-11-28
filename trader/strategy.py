@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from .config import StrategyConfig
+from .config import StrategyConfig, TurboConfig
 
 
 def min_history(cfg: StrategyConfig) -> int:
@@ -127,3 +127,40 @@ def signal_table(closes: pd.DataFrame, cfg: StrategyConfig) -> list[dict]:
                      "target": weights.get(sym, 0.0), "why": why})
     rows.sort(key=lambda r: (r["rank"] is None, r["rank"] or 0, -r["score"]))
     return rows
+
+
+# ----------------------------------------------------------------------------- turbo sleeve
+def turbo_min_history(t: TurboConfig) -> int:
+    return max(t.sma_window, t.vol_window) + 2
+
+
+def turbo_fraction(closes: pd.DataFrame, t: TurboConfig) -> pd.Series:
+    """Share of the turbo sleeve to hold in t.trade on each day (0..1). NaN during warm-up."""
+    sig = closes[t.signal]
+    trend = sig > sig.rolling(t.sma_window, min_periods=t.sma_window).mean()
+    vol = closes[t.trade].pct_change().rolling(t.vol_window, min_periods=t.vol_window).std() * (252 ** 0.5)
+    size = (t.vol_target / vol).clip(upper=1.0)
+    frac = trend.astype(float) * size
+    return frac.where(sig.rolling(t.sma_window, min_periods=t.sma_window).mean().notna() & vol.notna())
+
+
+def turbo_status(closes: pd.DataFrame, t: TurboConfig) -> dict:
+    sig = closes[t.signal]
+    sma_ = sig.rolling(t.sma_window, min_periods=t.sma_window).mean().iloc[-1]
+    vol = float(closes[t.trade].pct_change().rolling(t.vol_window).std().iloc[-1] * (252 ** 0.5))
+    frac = float(turbo_fraction(closes, t).iloc[-1])
+    return {"signal": t.signal, "trade": t.trade, "signal_price": float(sig.iloc[-1]), "sma": float(sma_),
+            "above": bool(sig.iloc[-1] > sma_), "pct_vs_sma": float(sig.iloc[-1] / sma_ - 1), "vol": vol,
+            "fraction": frac, "account_weight": frac * t.allocation, "allocation": t.allocation}
+
+
+def combine(core: dict[str, float], frac: float, t: TurboConfig, safe_asset: str) -> dict[str, float]:
+    """Merge core weights (scaled to 1 - allocation) with the turbo sleeve (idle part in safe asset)."""
+    a = t.allocation if t.enabled else 0.0
+    out = {k: v * (1 - a) for k, v in core.items()}
+    if a:
+        if frac > 0:
+            out[t.trade] = frac * a
+        if frac < 1:
+            out[safe_asset] = out.get(safe_asset, 0.0) + (1 - frac) * a
+    return {k: v for k, v in out.items() if v > 1e-9}

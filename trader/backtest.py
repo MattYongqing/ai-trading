@@ -13,7 +13,8 @@ import pandas as pd
 
 from .config import Settings
 from .risk import cap_weights
-from .strategy import is_rebalance_day, min_history, scores, volatility, weights_from_scores
+from .strategy import (combine, is_rebalance_day, min_history, scores, turbo_fraction, turbo_min_history,
+                       volatility, weights_from_scores)
 
 
 @dataclass
@@ -46,19 +47,24 @@ def _stats(eq: pd.Series, turnover: float | None = None) -> dict:
 def run_backtest(closes: pd.DataFrame, s: Settings, cost_bps: float = 5.0,
                  benchmark: str = "SPY", start_capital: float = 100_000.0,
                  start: str | pd.Timestamp | None = None) -> BacktestResult:
-    st = s.strategy
-    syms = st.universe + [st.safe_asset]
-    missing = [x for x in syms if x not in closes.columns]
+    st, tb = s.strategy, s.turbo
+    turbo = tb.enabled
+    syms = st.universe + [st.safe_asset] + ([tb.trade] if turbo else [])
+    cols = list(dict.fromkeys(syms + ([tb.signal] if turbo else [])))
+    missing = [x for x in cols if x not in closes.columns]
     if missing:
         raise ValueError(f"Missing price history for {missing}")
-    px = closes[syms].dropna(how="any")
-    if len(px) <= min_history(st) + 1:
+    px_all = closes[cols].dropna(how="any")
+    px = px_all[syms]
+    warm = max(min_history(st), turbo_min_history(tb) if turbo else 0)
+    if len(px) <= warm + 1:
         raise ValueError("Not enough overlapping history for the backtest")
 
     sc = scores(px, st).shift(1)        # signal on day d uses data through d-1
     vol = volatility(px, st).shift(1)
+    tf = turbo_fraction(px_all, tb).shift(1).fillna(0.0) if turbo else None
     rets = px.pct_change().fillna(0.0)
-    dates = px.index[min_history(st) + 1:]
+    dates = px.index[warm + 1:]
     if start is not None:  # earlier data is still used to warm up the signals
         dates = dates[dates >= pd.Timestamp(start)]
     if len(dates) < 2:
@@ -70,6 +76,10 @@ def run_backtest(closes: pd.DataFrame, s: Settings, cost_bps: float = 5.0,
     VOL = vol.loc[dates] if st.weighting == "inverse_vol" else None
     pos = {sym: i for i, sym in enumerate(syms)}
     invest = 1 - s.risk.cash_buffer_pct
+    TF = tf.loc[dates].to_numpy() if turbo else None
+    exempt = (tb.trade,) if turbo else ()
+    a = tb.allocation if turbo else 0.0
+    iq, isafe = (pos[tb.trade], pos[st.safe_asset]) if turbo else (None, None)
     w = np.zeros(len(syms))
     eq = np.empty(len(dates))
     hist = np.empty((len(dates), len(syms)))
@@ -88,8 +98,9 @@ def run_backtest(closes: pd.DataFrame, s: Settings, cost_bps: float = 5.0,
         cur *= 1 + port                                   # earn today's return on yesterday's holdings
         w = w * (1 + r) / (1 + port)                      # drift; cash earns 0
         if reb[k]:
-            tgt = cap_weights(weights_from_scores(SC.iloc[k], st, None if VOL is None else VOL.iloc[k]),
-                              s.risk, st.safe_asset)
+            core = weights_from_scores(SC.iloc[k], st, None if VOL is None else VOL.iloc[k])
+            tgt = cap_weights(combine(core, float(TF[k]) if turbo else 0.0, tb, st.safe_asset),
+                              s.risk, st.safe_asset, exempt)
             new_w = np.zeros(len(syms))
             for sym, wt in tgt.items():
                 new_w[pos[sym]] = wt * invest
@@ -100,6 +111,24 @@ def run_backtest(closes: pd.DataFrame, s: Settings, cost_bps: float = 5.0,
             cur *= 1 - trade * cost_bps / 1e4
             turnover += trade
             w, last_reb = new_w, d
+        elif turbo:
+            # between core rebalances only the turbo ETF moves, swapping with T-bills (same as plan_turbo)
+            want, have = TF[k] * a * invest, w[iq]
+            delta = want - have
+            if abs(delta) >= max(tb.min_change * a, 1e-9):
+                if delta > 0:
+                    spare = max(0.0, invest - w.sum())
+                    from_b = min(w[isafe], max(0.0, delta - spare))
+                    buy = min(delta, spare + from_b)
+                    w[isafe] -= from_b
+                    w[iq] += buy
+                    trade = from_b + buy
+                else:
+                    w[iq] = want
+                    w[isafe] += -delta
+                    trade = -2 * delta
+                cur *= 1 - trade * cost_bps / 1e4
+                turnover += trade
         eq[k] = cur
         hist[k] = w
 

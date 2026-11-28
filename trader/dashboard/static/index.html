@@ -151,10 +151,11 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   <!-- STRATEGY -->
   <section id="tab-strategy" class="hidden">
     <div class="card">
-      <h3>Signal board <span class="r muted" style="font-size:12px" id="sigAsof"></span></h3>
+      <h3>Core rotation: signal board <span class="r muted" style="font-size:12px" id="sigAsof"></span></h3>
       <p class="explain" id="stratExplain"></p>
       <table id="sigTable"><thead></thead><tbody></tbody></table>
     </div>
+    <div class="card hidden" id="turboCard" style="margin-top:16px"><h3>Turbo sleeve</h3><div id="turboOut"></div></div>
     <div class="grid g2" style="margin-top:16px">
       <div class="card">
         <h3>If the bot ran right now <span class="r"><button class="btn" id="previewNow">Preview orders</button></span></h3>
@@ -304,7 +305,7 @@ async function loadState(){
   try{
     S = await api("/api/state");
     $("#errBanner").style.display = "none";
-    renderHeader(); renderPositions(); renderAlloc(); renderSignals(); renderGuards();
+    renderHeader(); renderPositions(); renderAlloc(); renderSignals(); renderTurbo(); renderGuards();
     $("#updated").textContent = "Updated " + new Date().toLocaleTimeString();
   }catch(e){ $("#errBanner").textContent = "Couldn't load data: " + e.message; $("#errBanner").style.display="block"; }
 }
@@ -398,6 +399,25 @@ function renderSignals(){
   if(safe) $("#sigTable tbody").insertAdjacentHTML("beforeend", `<tr><td class="l muted">—</td><td class="l"><span class="sym">${esc(st.safe_asset)}</span></td><td colspan="${lbs.length+4}" class="muted">safe asset (fills empty slots)</td><td class="num">${fmtP(safe[1],0,false)}</td><td class="l muted">from last run</td></tr>`);
 }
 
+function renderTurbo(){
+  const card = $("#turboCard"), t = S.turbo, c = S.turbo_cfg;
+  if(!c || !c.enabled){ card.classList.add("hidden"); return; }
+  card.classList.remove("hidden");
+  if(!t || t.error){ $("#turboOut").innerHTML = `<span class="warn">${esc(t?.error || "No data yet")}</span>`; return; }
+  const held = S.positions.find(p=>p.symbol===t.trade);
+  $("#turboOut").innerHTML = `<p class="explain">${fmtP(c.allocation,0,false)} of the account. Each trading day: if <b>${esc(t.signal)}</b> is above its ${c.sma_window}-day average,
+    hold <b>${esc(t.trade)}</b> sized so the sleeve targets ${fmtP(c.vol_target,0,false)} volatility (calmer markets = bigger position, never above 100% of the sleeve).
+    Otherwise the sleeve waits in ${esc(S.strategy.safe_asset)}. It resizes only when the target moves by ${fmtP(c.min_change,0,false)} of the sleeve or more.</p>
+    <div class="grid g3">
+      <div><div class="muted" style="font-size:12px">Trend</div><div class="num" style="font-size:18px"><span class="${t.above?"up":"down"}">${t.above?"▲ ON":"▼ OFF"}</span></div>
+        <div class="muted num" style="font-size:12px">${esc(t.signal)} ${fmt$(t.signal_price)} vs ${c.sma_window}d avg ${fmt$(t.sma)} (${fmtP(t.pct_vs_sma,1)})</div></div>
+      <div><div class="muted" style="font-size:12px">${esc(t.trade)} volatility (${c.vol_window}d)</div><div class="num" style="font-size:18px">${fmtP(t.vol,0,false)}</div>
+        <div class="muted num" style="font-size:12px">target ${fmtP(c.vol_target,0,false)} → size ${fmtP(Math.min(1,c.vol_target/t.vol),0,false)} of sleeve when trend is on</div></div>
+      <div><div class="muted" style="font-size:12px">Target now</div><div class="num" style="font-size:18px">${fmtP(t.account_weight,1,false)} of account</div>
+        <div class="muted num" style="font-size:12px">${fmtP(t.fraction,0,false)} of the sleeve · holding now ${fmtP(held?held.weight:0,1,false)}</div></div>
+    </div>`;
+}
+
 function renderGuards(){
   const c = S.strategy, g = S.gates;
   api("/api/config").then(cfg => {
@@ -469,6 +489,15 @@ const FIELDS = [
   {k:"strategy.weighting", label:"Position sizing", type:"select", opts:["equal","inverse_vol"], help:"equal: same dollars in each pick. inverse_vol: calmer ETFs get more money, so each carries similar risk."},
   {k:"strategy.vol_window", label:"Volatility window (days)", type:"int", min:10, max:260, help:"Only used by inverse_vol. 63 ≈ 3 months of daily moves."},
   {k:"strategy.rebalance", label:"Rebalance", type:"select", opts:["daily","weekly","monthly"], help:"How often targets are re-checked. Monthly trades least."},
+  {sec:"Turbo sleeve (leveraged)"},
+  {k:"turbo.enabled", label:"Turbo on", type:"bool", help:"Put part of the account in a 3x ETF, sized by volatility, while its trend is up."},
+  {k:"turbo.allocation", label:"Turbo share of account", type:"pct", help:"The rest runs the core rotation above. 50% = Core + Turbo."},
+  {k:"turbo.signal", label:"Trend signal ETF", type:"text", help:"Trend is judged on this unleveraged ETF (QQQ)."},
+  {k:"turbo.trade", label:"Leveraged ETF held", type:"text", help:"What the sleeve buys (TQQQ = 3x Nasdaq-100)."},
+  {k:"turbo.sma_window", label:"Turbo trend window (days)", type:"int", min:20, max:400, help:"Hold only while the signal ETF is above this moving average."},
+  {k:"turbo.vol_target", label:"Turbo volatility target", type:"pct", help:"The sleeve shrinks when markets get turbulent. 30% tested best; higher = bolder."},
+  {k:"turbo.vol_window", label:"Volatility window (days)", type:"int", min:5, max:260, help:"Days of leveraged-ETF moves used to measure volatility."},
+  {k:"turbo.min_change", label:"Turbo trade band", type:"pct", help:"Only resize when the target moves by this share of the sleeve (cuts daily churn)."},
   {sec:"Risk"},
   {k:"risk.max_position_pct", label:"Max per position", type:"pct", help:"Overflow goes to the safe asset. Must be ≥ 1 / positions to hold."},
   {k:"risk.cash_buffer_pct", label:"Cash buffer", type:"pct", help:"Share of equity always kept in cash."},

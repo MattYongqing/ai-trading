@@ -13,7 +13,8 @@ import urllib.request
 import pandas as pd
 
 SYMS = ["^GSPC", "^NDX", "^IRX", "SPY", "QQQ", "TQQQ", "UPRO", "QLD", "SSO", "TLT", "IEF", "GLD", "BIL", "SHY",
-        "TMF", "IWM", "EFA", "EEM", "VNQ", "DBC", "XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB"]
+        "TMF", "IWM", "EFA", "EEM", "VNQ", "DBC", "XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB",
+        "BTC-USD", "ETH-USD"]
 
 
 def fetch(sym: str) -> pd.Series:

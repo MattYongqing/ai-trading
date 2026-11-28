@@ -154,9 +154,9 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
     def switcher(s: Settings) -> dict:
         """Links between the paper (:8088), Robinhood (:8089) and Webull (:8090) dashboards."""
         st = Path(s.state_dir)
-        rh_tokens = st / "robinhood_oauth.json" if s.broker == "robinhood" else st / "robinhood" / "robinhood_oauth.json"
         from .. import webull
         from ..config import ROOT
+        rh_tokens = st / "robinhood_oauth.json" if s.broker == "robinhood" else ROOT / "state" / "robinhood" / "robinhood_oauth.json"
         return {"current": s.broker, "robinhood_connected": rh_tokens.exists(), "webull_connected": webull.connected(),
                 # each dashboard container only mounts its own config, but all share state/
                 "webull_bot": s.broker == "webull" or (ROOT / "config.webull.yaml").exists()

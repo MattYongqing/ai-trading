@@ -64,7 +64,13 @@ try {
     $envHash = if (Test-Path .env) { (Get-FileHash .env -Algorithm SHA256).Hash } else { "" }
     $envChanged = -not (Test-Path $envHashFile) -or ((Get-Content $envHashFile -ErrorAction SilentlyContinue) -ne $envHash)
 
-    if ($local -eq $remote -and -not $Force) {
+    # Rebuild if the running containers were built from different code than this folder has
+    # (e.g. someone pulled the code without rebuilding).
+    $builtFile = Join-Path $PSScriptRoot "state\.built_commit"
+    $built = if (Test-Path $builtFile) { (Get-Content $builtFile -ErrorAction SilentlyContinue | Select-Object -First 1) } else { "" }
+    $needsBuild = ($built -ne $local)
+
+    if ($local -eq $remote -and -not $Force -and -not $needsBuild) {
         # No new code. Still make sure the bot is running with the current .env.
         if (Wait-Docker) {
             if ($envChanged) {
@@ -79,9 +85,11 @@ try {
         exit 0
     }
 
-    $changes = git log --oneline "$local..$remote" 2>$null
-    git pull --ff-only --quiet origin main
-    if ($LASTEXITCODE -ne 0) { throw "git pull failed: local code files were edited. Run 'git status' to see which." }
+    $changes = if ($local -ne $remote) { git log --oneline "$local..$remote" 2>$null } else { $null }
+    if ($local -ne $remote) {
+        git pull --ff-only --quiet origin main
+        if ($LASTEXITCODE -ne 0) { throw "git pull failed: local code files were edited. Run 'git status' to see which." }
+    }
     if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
     if (Test-Path .venv) { & .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt }
 
@@ -89,6 +97,7 @@ try {
     docker compose up -d --build --force-recreate 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker compose build failed; run 'docker compose up -d --build' to see why" }
     Set-Content $envHashFile $envHash
+    Set-Content $builtFile (git rev-parse HEAD).Trim()
 
     $new = (git rev-parse --short HEAD).Trim()
     Log "Updated to $new"

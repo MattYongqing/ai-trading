@@ -54,10 +54,14 @@ function Wait-Docker {
 }
 
 # Robinhood services run only after you've connected Robinhood (Connect Robinhood.cmd).
+# The Webull bot runs once config.webull.yaml exists (copy it from config.webull.example.yaml).
+$profiles = @()
 if (Test-Path (Join-Path $PSScriptRoot "state\robinhood\robinhood_oauth.json")) {
-    $env:COMPOSE_PROFILES = "robinhood"
+    $profiles += "robinhood"
     if (-not (Test-Path config.robinhood.yaml)) { Copy-Item config.robinhood.example.yaml config.robinhood.yaml }
 }
+if (Test-Path (Join-Path $PSScriptRoot "config.webull.yaml")) { $profiles += "webull" }
+$env:COMPOSE_PROFILES = ($profiles -join ",")
 
 try {
     # Don't restart the bot while it might be trading (9:25 am - 4:05 pm ET on weekdays).
@@ -90,7 +94,7 @@ try {
                 if ($LASTEXITCODE -eq 0) { Set-Content $envHashFile $envHash; Log ".env changed; containers restarted."; Notify "Paper trader restarted with updated .env settings." }
             } else {
                 $running = docker compose ps --status running --services 2>$null
-                $wanted = @("papertrader") + $(if ($env:COMPOSE_PROFILES -eq "robinhood") { @("robinhood-bot") } else { @() })
+                $wanted = @("papertrader") + $(if ($profiles -contains "robinhood") { @("robinhood-bot") } else { @() }) + $(if ($profiles -contains "webull") { @("webull-bot") } else { @() })
                 if (($wanted | Where-Object { -not ($running -match $_) }).Count -gt 0) { Log "Containers not running; starting them."; docker compose up -d 2>&1 | Out-Null }
             }
         }

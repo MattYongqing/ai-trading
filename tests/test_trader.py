@@ -756,3 +756,140 @@ def test_all_holdings_merges_brokers(monkeypatch):
     monkeypatch.setattr(holdings, "_webull_accounts", lambda: (_ for _ in ()).throw(RuntimeError("token expired")))
     d2 = holdings.all_holdings()
     assert len(d2["accounts"]) == 1 and "webull" in d2["errors"]
+
+
+# ---------------------------------------------------------------- Webull bot
+class FakeWebullTrade:
+    """Text replies in the same format as the local Webull MCP server."""
+    LIST = "=== Account List ===\n1. ID: ACC123456789  User ID: U1  Number: 5UX4455  Type: MARGIN  Class: X  Label: Individual Margin"
+    BAL = ("=== Account Balance ===\nCurrency:              USD\nTotal Cash Balance:    500.00\n"
+           "Net Liquidation:       1500.00\n\n  --- USD ---\n  Buying Power:        3000.00\n")
+    POS = ("=== Positions ===\n"
+           "  Symbol: PLTR  Position ID: P1  Qty: 4  Type: EQUITY  Cost: 50.00  Last: 175.00  Market Value: 700.00  Unrealized P&L: 500.00  Currency: USD\n"
+           "  Symbol: SPY  Position ID: P2  Qty: 0.5  Type: EQUITY  Cost: 580.00  Last: 600.00  Market Value: 300.00  Unrealized P&L: 10.00  Currency: USD")
+    OPEN = ("=== Open Orders ===\n\n[Order Entry 1]\nClient Order ID:  ptbotabc\nCombo Type:       NORMAL\n\n  [Order Details]\n"
+            "    Client Order ID:    ptbotabc\n    Symbol:             QQQ\n    Side:               BUY\n    Status:             SUBMITTED\n"
+            "\n[Order Entry 2]\nClient Order ID:  myown1\n\n  [Order Details]\n    Client Order ID:    myown1\n    Symbol:             PLTR\n"
+            "    Side:               SELL\n    Status:             SUBMITTED\n")
+
+    def __init__(self):
+        self.calls = []
+
+    def _reply(self, tool, args):
+        from trader.webull import _refuse_trading
+        from trader.webull_broker import TRADE_TOOLS
+        if tool not in TRADE_TOOLS:
+            _refuse_trading(tool)
+        self.calls.append((tool, dict(args or {})))
+        return {"get_account_list": self.LIST, "get_account_balance": self.BAL, "get_account_positions": self.POS,
+                "get_open_orders": self.OPEN, "preview_stock_order": "=== Order Preview ===\n  Estimated Cost: 1",
+                "place_stock_order": "client_order_id: x\norder_id: 1", "cancel_order": "ok"}.get(tool, "")
+
+    def session(self, fn):
+        import anyio
+
+        async def call(tool, args=None):
+            return self._reply(tool, args)
+        return anyio.run(fn, call)
+
+    def call(self, tool, args=None):
+        return self._reply(tool, args)
+
+
+def _wb(tmp_path, **wb):
+    from trader.config import parse_raw
+    from trader.webull_broker import WebullBroker
+
+    class Data:
+        def clock(self):
+            return {"is_open": True}
+
+        def daily_closes(self, syms, days, end=None):
+            return pd.DataFrame({s: [100.0] for s in syms})
+    s = parse_raw({"broker": "webull", "webull": wb})
+    s.state_dir = tmp_path
+    fake = FakeWebullTrade()
+    return WebullBroker(s, mcp=fake, data=Data()), fake
+
+
+def test_webull_bot_counts_only_cash_and_strategy_etfs(tmp_path):
+    b, _ = _wb(tmp_path)
+    snap = b.snapshot()
+    assert snap.cash == 500.0                      # margin buying power (3000) is ignored
+    assert snap.positions == {"SPY": 300.0}        # PLTR is yours, not the bot's
+    assert snap.equity == 800.0
+
+
+def test_webull_bot_shadow_previews_but_never_places(tmp_path):
+    from trader.risk import Order
+    b, fake = _wb(tmp_path)
+    b.snapshot()
+    assert b.submit(Order("QQQ", "buy", 200.0)) == "shadow"
+    assert b.review(Order("SPY", "sell", 0, close_all=True)) == "Webull preview OK"
+    tools = [c[0] for c in fake.calls]
+    assert "preview_stock_order" in tools and "place_stock_order" not in tools
+    b.cancel_open_orders()                          # shadow: cancels nothing
+    assert "cancel_order" not in [c[0] for c in fake.calls]
+
+
+def test_webull_bot_never_touches_your_stocks(tmp_path):
+    from trader.risk import Order
+    b, _ = _wb(tmp_path, live_orders=True)
+    b.snapshot()
+    with pytest.raises(PermissionError):
+        b.submit(Order("PLTR", "sell", 0, close_all=True))
+    from trader.webull_broker import WebullBroker
+    real = WebullBroker(b.s)                       # Webull's server gets an allow-list of strategy ETFs only
+    assert "PLTR" not in real.mcp.whitelist and "SPY" in real.mcp.whitelist
+
+
+def test_webull_bot_live_orders_and_caps(tmp_path):
+    from trader.risk import Order
+    b, fake = _wb(tmp_path, live_orders=True, max_order_usd=250, max_day_usd=300)
+    b.snapshot()
+    coid = b.submit(Order("QQQ", "buy", 200.0))
+    assert coid.startswith("ptbot") and len(coid) <= 32
+    place = [a for t, a in fake.calls if t == "place_stock_order"][0]
+    assert place["entrust_type"] == "AMOUNT" and place["total_cash_amount"] == 200.0 and place["side"] == "BUY"
+    with pytest.raises(RuntimeError):
+        b.submit(Order("QQQ", "buy", 260.0))       # over per-order cap
+    with pytest.raises(RuntimeError):
+        b.submit(Order("GLD", "buy", 150.0))       # over the day cap (200 + 150 > 300)
+    b.submit(Order("SPY", "sell", 0, close_all=True))
+    sell = [a for t, a in fake.calls if t == "place_stock_order"][-1]
+    assert sell["entrust_type"] == "QTY" and sell["quantity"] == 0.5 and sell["side"] == "SELL"
+    b.cancel_open_orders()
+    cancelled = [a["client_order_id"] for t, a in fake.calls if t == "cancel_order"]
+    assert cancelled == ["ptbotabc"]               # your own open order is left alone
+
+
+def test_webull_trading_client_allows_only_listed_tools(tmp_path):
+    from trader.webull import WebullMCP
+    from trader.webull_broker import TRADE_TOOLS
+    m = WebullMCP(state_dir=tmp_path, allow=TRADE_TOOLS)
+    m._guard("place_stock_order")
+    for bad in ("replace_stock_order", "place_option_order", "place_algo_order", "place_stock_combo_order"):
+        with pytest.raises(PermissionError):
+            m._guard(bad)
+
+
+def test_webull_server_env_sandbox_whitelist(monkeypatch, tmp_path):
+    from trader import webull
+    monkeypatch.setenv("WEBULL_SANDBOX_APP_KEY", "k")
+    monkeypatch.setenv("WEBULL_SANDBOX_APP_SECRET", "s")
+    env = webull.server_env(tmp_path, environment="sandbox", toolsets="account,trading",
+                            whitelist=["SPY", "BIL"], max_order_usd=500)
+    assert env["WEBULL_ENVIRONMENT"] == "uat" and env["WEBULL_APP_KEY"] == "k"
+    assert env["WEBULL_SYMBOL_WHITELIST"] == "BIL,SPY" and env["WEBULL_MAX_ORDER_NOTIONAL_USD"] == "500.0"
+
+
+def test_webull_config_defaults_to_sandbox_shadow():
+    from trader.brokers import is_real_money, mode_label
+    from trader.config import parse_raw
+    s = parse_raw({"broker": "webull"})
+    assert s.webull.environment == "sandbox" and not s.webull.live_orders and not is_real_money(s)
+    assert "shadow" in mode_label(s)
+    s2 = parse_raw({"broker": "webull", "webull": {"environment": "prod", "live_orders": True}})
+    assert is_real_money(s2)
+    with pytest.raises(ValueError):
+        parse_raw({"broker": "webull", "webull": {"environment": "paper"}})

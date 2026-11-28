@@ -36,25 +36,40 @@ def _refuse_trading(tool: str) -> None:
         raise PermissionError(f"Webull integration is view-only; refusing to call {tool}")
 
 
-def _keys() -> tuple[str, str]:
-    return os.environ.get("WEBULL_APP_KEY", "").strip(), os.environ.get("WEBULL_APP_SECRET", "").strip()
+SANDBOX_STATE_DIR = ROOT / "state" / "webull-sandbox"
 
 
-def connected() -> bool:
-    """True once the App Key and Secret are in .env."""
-    key, secret = _keys()
+def _keys(environment: str = "prod") -> tuple[str, str]:
+    pre = "WEBULL_SANDBOX_APP_" if environment == "sandbox" else "WEBULL_APP_"
+    return os.environ.get(pre + "KEY", "").strip(), os.environ.get(pre + "SECRET", "").strip()
+
+
+def connected(environment: str = "prod") -> bool:
+    """True once the App Key and Secret (live, or sandbox) are in .env."""
+    key, secret = _keys(environment)
     return bool(key and secret)
 
 
-def server_env(state_dir: Path = STATE_DIR) -> dict[str, str]:
-    """Environment for the Webull server: live US account, account tools only."""
-    key, secret = _keys()
+def token_dir(environment: str = "prod") -> Path:
+    return SANDBOX_STATE_DIR if environment == "sandbox" else STATE_DIR
+
+
+def server_env(state_dir: Path = STATE_DIR, *, environment: str = "prod", toolsets: str = "account",
+               whitelist: list[str] | None = None, max_order_usd: float | None = None) -> dict[str, str]:
+    """Environment for the Webull server. Default: live US account, account tools only (view-only)."""
+    key, secret = _keys(environment)
     if not (key and secret):
-        raise RuntimeError("Webull isn't set up: add WEBULL_APP_KEY and WEBULL_APP_SECRET to .env")
+        pre = "WEBULL_SANDBOX_APP_" if environment == "sandbox" else "WEBULL_APP_"
+        raise RuntimeError(f"Webull isn't set up: add {pre}KEY and {pre}SECRET to .env")
     Path(state_dir).mkdir(parents=True, exist_ok=True)
-    return {**os.environ, "WEBULL_APP_KEY": key, "WEBULL_APP_SECRET": secret,
-            "WEBULL_REGION_ID": "us", "WEBULL_ENVIRONMENT": "prod",
-            "WEBULL_TOOLSETS": "account", "WEBULL_TOKEN_DIR": str(state_dir)}
+    env = {**os.environ, "WEBULL_APP_KEY": key, "WEBULL_APP_SECRET": secret,
+           "WEBULL_REGION_ID": "us", "WEBULL_ENVIRONMENT": "uat" if environment == "sandbox" else "prod",
+           "WEBULL_TOOLSETS": toolsets, "WEBULL_TOKEN_DIR": str(state_dir)}
+    if whitelist:   # Webull's own server refuses orders for any other symbol
+        env["WEBULL_SYMBOL_WHITELIST"] = ",".join(sorted(set(whitelist)))
+    if max_order_usd:
+        env["WEBULL_MAX_ORDER_NOTIONAL_USD"] = str(float(max_order_usd))
+    return env
 
 
 class WebullMCP:
@@ -62,14 +77,24 @@ class WebullMCP:
 
     LOGIN_CMD = LOGIN_CMD
 
-    def __init__(self, state_dir: Path = STATE_DIR):
-        self.state_dir = Path(state_dir)
+    def __init__(self, state_dir: Path | None = None, *, environment: str = "prod", toolsets: str = "account",
+                 allow: tuple[str, ...] = (), whitelist: list[str] | None = None, max_order_usd: float | None = None):
+        self.environment = environment
+        self.state_dir = Path(state_dir) if state_dir else token_dir(environment)
+        self.toolsets, self.allow = toolsets, frozenset(allow)
+        self.whitelist, self.max_order_usd = whitelist, max_order_usd
         self._tools: dict[str, dict] | None = None
+
+    def _guard(self, tool: str) -> None:
+        if tool not in self.allow:   # only the exact tools a trading client was given; everything else read-only
+            _refuse_trading(tool)
 
     def _params(self):
         from mcp import StdioServerParameters
+        env = server_env(self.state_dir, environment=self.environment, toolsets=self.toolsets,
+                         whitelist=self.whitelist, max_order_usd=self.max_order_usd)
         return StdioServerParameters(command=sys.executable, args=["-m", SERVER_MODULE, "serve"],
-                                     env=server_env(self.state_dir), cwd=str(self.state_dir))
+                                     env=env, cwd=str(self.state_dir))
 
     async def _session_call(self, fn):
         from mcp import ClientSession
@@ -109,7 +134,7 @@ class WebullMCP:
     def call_many(self, pairs: list[tuple[str, dict | None]]) -> list[Any]:
         """[(tool, args), ...] over ONE session -> [result or Exception, ...]."""
         for tool, _ in pairs:
-            _refuse_trading(tool)
+            self._guard(tool)
 
         async def go(session):
             out = []
@@ -134,7 +159,7 @@ class WebullMCP:
                                for t in res.tools}
 
             async def call(tool, args=None):
-                _refuse_trading(tool)
+                self._guard(tool)
                 res = await session.call_tool(tool, {k: v for k, v in (args or {}).items() if v is not None})
                 data = parse_result(res)
                 if getattr(res, "isError", False) or looks_like_error(data):
@@ -207,10 +232,11 @@ def text_balance(data: Any) -> Any:
     return out
 
 
-def login(state_dir: Path = STATE_DIR) -> int:
+def login(state_dir: Path | None = None, environment: str = "prod") -> int:
     """Create the Webull API token (approve in the Webull app if 2FA is on). Returns the exit code."""
+    state_dir = Path(state_dir) if state_dir else token_dir(environment)
     return subprocess.call([sys.executable, "-m", SERVER_MODULE, "auth"],
-                           env=server_env(state_dir), cwd=str(state_dir))
+                           env=server_env(state_dir, environment=environment), cwd=str(state_dir))
 
 
 def _find_tool(tools: dict, must: tuple[str, ...], any_of: tuple[str, ...] = ()) -> str | None:

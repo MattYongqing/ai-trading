@@ -36,7 +36,23 @@ def _robinhood_accounts() -> list[dict]:
 
 def _webull_accounts() -> list[dict]:
     from .webull import WebullView
-    return WebullView().all_accounts()
+    accts = WebullView().all_accounts()
+    cfg = ROOT / "config.webull.yaml"
+    if cfg.exists():  # mark what the Webull bot manages (only when it trades your real account)
+        try:
+            s = load_settings(cfg)
+            if s.webull.environment == "prod":
+                st, tb = s.strategy, s.turbo
+                bot_syms = set(st.universe) | {st.safe_asset} | ({tb.trade} if tb.enabled else set())
+                want = str(s.webull.account_id or "")
+                for a in accts:
+                    if (not want or a["last4"] == want[-4:]) and (want or len(accts) == 1):
+                        a["bot"] = True
+                        for p in a["positions"]:
+                            p["bot"] = p["symbol"] in bot_syms
+        except Exception:
+            log.exception("couldn't read config.webull.yaml")
+    return accts
 
 
 def all_holdings() -> dict:

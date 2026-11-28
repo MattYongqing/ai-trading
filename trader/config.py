@@ -75,6 +75,18 @@ class RobinhoodConfig:
 
 
 @dataclass
+class WebullConfig:
+    """Webull account for the bot. Starts in Webull's SANDBOX (test money) and in shadow mode.
+    Real orders need live_orders: true AND dry_run: false. With environment: prod that is REAL MONEY.
+    Stocks you hold yourself are never sold: Webull's server only accepts orders for the strategy's ETFs."""
+    environment: str = "sandbox"      # sandbox (Webull test money, sandbox keys) | prod (your real account)
+    live_orders: bool = False
+    account_id: str = ""              # blank = the only stock account; or its last 4 digits / full ID
+    max_order_usd: float = 1000.0     # hard cap per buy order (also enforced by Webull's server)
+    max_day_usd: float = 3000.0       # hard cap on total buys per day
+
+
+@dataclass
 class ScheduleConfig:
     run_time: str = "15:45"              # America/New_York, trading days only
     report_day: str = "fri"              # weekly Telegram report after the run
@@ -86,9 +98,10 @@ class Settings:
     risk: RiskConfig = field(default_factory=RiskConfig)
     turbo: TurboConfig = field(default_factory=TurboConfig)
     robinhood: RobinhoodConfig = field(default_factory=RobinhoodConfig)
+    webull: WebullConfig = field(default_factory=WebullConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     data_feed: str = "sip"               # free plan allows SIP history older than 15 min
-    broker: str = "alpaca"               # alpaca (paper) | robinhood (real money, Agentic account)
+    broker: str = "alpaca"               # alpaca (paper) | robinhood (Agentic account) | webull
     dry_run: bool = False                # compute orders, never submit
     state_dir: Path = ROOT / "state"
     api_key: str = ""
@@ -113,7 +126,7 @@ def _fill(cls, data: dict | None):
 def parse_raw(raw: dict | None) -> Settings:
     """Build + validate Settings from a config.yaml-shaped dict (no secrets, no disk)."""
     raw = raw or {}
-    unknown = set(raw) - {"strategy", "risk", "turbo", "robinhood", "schedule", "data_feed", "dry_run", "state_dir", "broker"}
+    unknown = set(raw) - {"strategy", "risk", "turbo", "robinhood", "webull", "schedule", "data_feed", "dry_run", "state_dir", "broker"}
     if unknown:
         raise ValueError(f"Unknown top-level keys: {sorted(unknown)}")
     s = Settings(
@@ -121,6 +134,7 @@ def parse_raw(raw: dict | None) -> Settings:
         risk=_fill(RiskConfig, raw.get("risk")),
         turbo=_fill(TurboConfig, raw.get("turbo")),
         robinhood=_fill(RobinhoodConfig, raw.get("robinhood")),
+        webull=_fill(WebullConfig, raw.get("webull")),
         schedule=_fill(ScheduleConfig, raw.get("schedule")),
     )
     s.broker = str(raw.get("broker", s.broker)).lower()
@@ -150,6 +164,8 @@ def load_settings(config_path_: str | Path | None = None) -> Settings:
     s.broker = os.environ.get("TRADER_BROKER", s.broker).lower()
     if s.broker == "robinhood" and "state_dir" not in raw:
         s.state_dir = ROOT / "state" / "robinhood"   # keep Robinhood's journal and login separate from paper
+    if s.broker == "webull" and "state_dir" not in raw:
+        s.state_dir = ROOT / "state" / "webull-bot"  # the bot's journal; the Webull token stays in state/webull
     s.state_dir = Path(os.environ.get("TRADER_STATE_DIR", s.state_dir))
     s.state_dir.mkdir(parents=True, exist_ok=True)
     s.api_key = os.environ.get("ALPACA_API_KEY", "")
@@ -164,7 +180,7 @@ def to_dict(s: Settings) -> dict:
     return {
         "broker": s.broker, "dry_run": s.dry_run, "data_feed": s.data_feed,
         "strategy": asdict(s.strategy), "risk": asdict(s.risk), "turbo": asdict(s.turbo),
-        "robinhood": asdict(s.robinhood), "schedule": asdict(s.schedule),
+        "robinhood": asdict(s.robinhood), "webull": asdict(s.webull), "schedule": asdict(s.schedule),
     }
 
 
@@ -172,7 +188,7 @@ def coerce(raw: dict) -> dict:
     """Fix types coming from a web form (numbers as strings, symbol lists, etc.)."""
     out = {"broker": str(raw.get("broker", "alpaca")).lower(), "dry_run": bool(raw.get("dry_run", False)),
            "data_feed": str(raw.get("data_feed", "sip"))}
-    types = {"strategy": StrategyConfig, "risk": RiskConfig, "turbo": TurboConfig, "robinhood": RobinhoodConfig,
+    types = {"strategy": StrategyConfig, "risk": RiskConfig, "turbo": TurboConfig, "robinhood": RobinhoodConfig, "webull": WebullConfig,
              "schedule": ScheduleConfig}
     for sect, cls in types.items():
         defaults, given, sec = asdict(cls()), raw.get(sect) or {}, {}
@@ -249,8 +265,13 @@ def validate(s: Settings) -> None:
             raise ValueError(f"risk.{name} must be between 0 and 1")
     if r.max_orders_per_run < 1 or r.min_trade_usd < 0 or r.max_data_age_days < 1:
         raise ValueError("max_orders_per_run and max_data_age_days must be >= 1, min_trade_usd >= 0")
-    if s.broker not in ("alpaca", "robinhood"):
-        raise ValueError("broker must be alpaca or robinhood")
+    if s.broker not in ("alpaca", "robinhood", "webull"):
+        raise ValueError("broker must be alpaca, robinhood or webull")
+    wb = s.webull
+    if wb.environment not in ("sandbox", "prod"):
+        raise ValueError("webull.environment must be sandbox or prod")
+    if wb.max_order_usd <= 0 or wb.max_day_usd < wb.max_order_usd:
+        raise ValueError("webull: max_order_usd must be > 0 and max_day_usd >= max_order_usd")
     rh = s.robinhood
     if rh.max_order_usd <= 0 or rh.max_day_usd < rh.max_order_usd:
         raise ValueError("robinhood: max_order_usd must be > 0 and max_day_usd >= max_order_usd")

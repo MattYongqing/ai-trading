@@ -1,0 +1,48 @@
+# Webull bot settings. Secrets go in .env, not here.
+# Starts in Webull's SANDBOX (test money) and in shadow mode: the bot plans trades and has
+# Webull preview them, but places nothing. Stocks you hold yourself are never traded:
+# Webull's server only accepts orders for the ETFs listed below.
+
+broker: webull
+
+dry_run: false        # true = plan orders and alert, but never submit
+data_feed: sip        # sip (free for history older than 15 min) or iex
+
+strategy:
+  universe: [SPY, QQQ, IWM, EFA, EEM, VNQ, TLT, IEF, GLD, DBC]
+  safe_asset: BIL     # T-bill ETF used when fewer than top_n assets qualify
+  top_n: 3
+  lookbacks: [21, 63, 126]   # trading days: ~1, 3, 6 months
+  sma_window: 200
+  rebalance: monthly          # daily | weekly | monthly
+
+turbo:                       # optional leveraged sleeve (see README "Core + Turbo")
+  enabled: false
+  allocation: 0.50           # share of the account in the turbo sleeve
+  signal: QQQ                # trend judged on this ETF
+  trade: TQQQ                # 3x Nasdaq-100 ETF held while the trend is up
+  sma_window: 200
+  vol_target: 0.30           # sleeve shrinks when markets get turbulent
+  vol_window: 20
+  min_change: 0.10           # resize only when target moves by 10% of the sleeve
+
+webull:
+  environment: sandbox       # sandbox = Webull test money (WEBULL_SANDBOX_APP_KEY) | prod = REAL MONEY
+  live_orders: false         # true = place orders (needs dry_run: false too)
+  account_id: ""             # blank = the only stock account; else its last 4 digits
+  max_order_usd: 1000        # hard cap per buy order
+  max_day_usd: 3000          # hard cap on total buys per day (sells are never capped)
+
+risk:
+  cash_buffer_pct: 0.02
+  max_position_pct: 0.40
+  min_trade_usd: 25
+  min_trade_pct: 0.01
+  daily_loss_halt_pct: 0.03   # pause buys after a 3% down day
+  drawdown_halt_pct: 0.15     # engage kill switch after a 15% drop from peak
+  max_orders_per_run: 20
+  max_data_age_days: 5
+
+schedule:
+  run_time: "15:45"           # ET, trading days
+  report_day: fri

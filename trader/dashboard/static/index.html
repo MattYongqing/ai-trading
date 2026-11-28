@@ -148,6 +148,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <div class="seg switcher" id="switcher">
       <a data-b="alpaca" title="Alpaca paper account">📄 Paper</a>
       <a data-b="robinhood" title="Robinhood Agentic account">🪶 Robinhood</a>
+      <a data-b="webull" title="Webull bot">🐂 Webull</a>
     </div>
     <span class="pill ok" id="modePill">PAPER</span>
     <span class="pill" id="marketPill">Market —</span>
@@ -259,7 +260,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 
   <!-- ALL ROBINHOOD ACCOUNTS (read-only) -->
   <section id="tab-accounts" class="hidden">
-    <div class="banner warn" style="display:block;background:var(--accent-bg);color:var(--accent)">👀 View only: all your connected brokerage accounts (Robinhood and Webull). The bot can only trade in the Robinhood account marked 🤖; everything else is read-only.</div>
+    <div class="banner warn" style="display:block;background:var(--accent-bg);color:var(--accent)">👀 View only: all your connected brokerage accounts (Robinhood and Webull). The bots only trade the strategy ETFs marked 🤖; your own stocks are never traded.</div>
     <div class="grid g4" id="aaKpis"></div>
     <div class="grid g2" style="margin-top:18px">
       <div class="card">
@@ -594,12 +595,14 @@ function renderAllAccounts(){
 function renderSwitcher(){
   const sw = S.switcher; if(!sw) return;
   document.querySelectorAll("#switcher a").forEach(a => {
-    const b = a.dataset.b, port = b === "robinhood" ? sw.robinhood_port : sw.paper_port, here = b === sw.current;
+    const b = a.dataset.b, port = {robinhood: sw.robinhood_port, webull: sw.webull_port}[b] || sw.paper_port, here = b === sw.current;
     a.classList.toggle("on", here);
-    const ready = b !== "robinhood" || sw.robinhood_connected;
+    const ready = b === "alpaca" || (b === "robinhood" && sw.robinhood_connected) || (b === "webull" && sw.webull_bot);
     a.classList.toggle("off", !here && !ready);
     if(here){ a.removeAttribute("href"); return; }
-    if(!ready){ a.removeAttribute("href"); a.title = "Robinhood isn't connected yet: double-click 'Connect Robinhood.cmd' in the bot folder";
+    if(!ready){ a.removeAttribute("href");
+      a.title = b === "robinhood" ? "Robinhood isn't connected yet: double-click 'Connect Robinhood.cmd' in the bot folder"
+                                  : "The Webull bot isn't set up yet: copy config.webull.example.yaml to config.webull.yaml, then run Update now.cmd";
       a.onclick = () => alertErr(new Error(a.title)); return; }
     a.onclick = null;
     a.href = `${location.protocol}//${location.hostname}:${port}/`;
@@ -612,7 +615,13 @@ function renderHeader(){
   $("#marketPill").className = "pill " + (S.clock.is_open ? "ok" : "");
   $("#marketPill").textContent = S.clock.is_open ? "● Market open" : "Market closed";
   $("#liveDot").classList.toggle("off", !S.clock.is_open);
-  if(S.broker === "robinhood"){
+  if(S.broker === "webull"){
+    const env = S.webull_env === "prod" ? "" : " · SANDBOX";
+    $("#modePill").textContent = S.real_money ? "WEBULL · REAL MONEY" : ("WEBULL" + env + " · " + (/orders/.test(S.mode) ? "TEST ORDERS" : "SHADOW (no orders)"));
+    $("#modePill").className = "pill " + (S.real_money ? "bad" : "warn");
+    document.title = (S.real_money ? "💵 " : "") + "Webull Trader";
+    $("#brandName").textContent = "Webull Trader";
+  } else if(S.broker === "robinhood"){
     $("#modePill").textContent = S.real_money ? "ROBINHOOD · REAL MONEY" : "ROBINHOOD · SHADOW (no real orders)";
     $("#modePill").className = "pill " + (S.real_money ? "bad" : "warn");
     document.title = (S.real_money ? "💵 " : "") + "Robinhood Trader";

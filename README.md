@@ -151,6 +151,29 @@ Command line (from this folder, with the venv active):
 `python -m trader --config config.robinhood.yaml robinhood login | check [--raw]`, plus the usual
 `status`, `run --dry-run`, and so on with the same `--config`.
 
+## Webull bot (optional; starts in Webull's sandbox)
+
+The same strategy can run in a Webull account. It is built like the Robinhood bot, with extra locks:
+
+- **Sandbox first.** `config.webull.yaml` starts with `environment: sandbox`, Webull's test-money
+  environment, using `WEBULL_SANDBOX_APP_KEY` / `WEBULL_SANDBOX_APP_SECRET` from `.env`.
+- **Shadow mode.** With `live_orders: false` it plans each trade and has Webull *preview* it, placing nothing.
+- **Your stocks are never traded.** Webull's own server is started with a symbol allow-list (the
+  strategy's ETFs only), so it rejects any order for a stock you hold yourself. Those holdings are
+  also left out of the bot's money.
+- **Cash only.** Margin buying power is never used.
+- Only `place_stock_order`, `preview_stock_order` and `cancel_order` may be called: no options, combos,
+  algo, crypto or replace. It cancels only its own orders (IDs start with `ptbot`).
+- Per-order and per-day buy caps (`max_order_usd`, `max_day_usd`), also passed to Webull's server.
+
+Start it: double-click **Connect Webull sandbox.cmd** (creates the sandbox token and `config.webull.yaml`),
+then **Update now.cmd**. Dashboard: http://localhost:8090 (or use the Paper | Robinhood | Webull switcher).
+Check what it sees any time: `python -m trader --config config.webull.yaml webull bot`.
+
+Moving on: `live_orders: true` in the sandbox places **test-money** orders. `environment: prod` +
+`live_orders: true` is **REAL MONEY** in your Webull account (uses `WEBULL_APP_KEY`). The bot only
+invests the account's *cash*, so add money to that account first.
+
 ## All accounts tab (Robinhood + Webull, view-only)
 
 The **💼 All accounts** tab, on both dashboards, shows every connected brokerage account: all your

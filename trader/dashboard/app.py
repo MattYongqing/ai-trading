@@ -20,6 +20,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from .. import notify
 from ..backtest import run_backtest
+from ..brokers import is_real_money, mode_label
 from ..config import Settings, coerce, load_settings, parse_raw, save_config, settings_label, to_dict
 from ..journal import Journal
 from ..risk import check_gates, kill_file, plan_orders
@@ -98,7 +99,7 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
     @app.get("/api/state", dependencies=[Depends(auth)])
     def api_state():
         s = settings()
-        fast = 60 if s.broker == "robinhood" else 10  # be gentle with Robinhood's server
+        fast = 60 if s.broker in ("robinhood", "webull") else 10  # be gentle with the brokers' servers
         acct = cache.get("acct", fast, lambda: b().account())
         clock = cache.get("clock", 30, lambda: b().clock())
         positions = cache.get("pos", fast, lambda: b().positions_detail())
@@ -139,7 +140,8 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             "unrealized_pl": sum(p["unrealized_pl"] or 0 for p in positions),
             "kill": kill_file(s.state_dir).read_text().strip() if kill_file(s.state_dir).exists() else None,
             "dry_run": s.dry_run, "next_run": next_run(s, clock), "broker": s.broker,
-            "real_money": s.broker == "robinhood" and s.robinhood.live_orders and not s.dry_run,
+            "real_money": is_real_money(s), "mode": mode_label(s),
+            "webull_env": s.webull.environment if s.broker == "webull" else None,
             "switcher": switcher(s),
             "last_run": runs[0] if runs else None, "last_rebalance": j.last_rebalance(),
             "last_orders": last_orders, "start_equity": start_equity, "risk_halt": s.risk.drawdown_halt_pct,
@@ -150,13 +152,16 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
         }
 
     def switcher(s: Settings) -> dict:
-        """Links between the paper (:8088) and Robinhood (:8089) dashboards."""
+        """Links between the paper (:8088), Robinhood (:8089) and Webull (:8090) dashboards."""
         st = Path(s.state_dir)
         rh_tokens = st / "robinhood_oauth.json" if s.broker == "robinhood" else st / "robinhood" / "robinhood_oauth.json"
         from .. import webull
+        from ..config import ROOT
         return {"current": s.broker, "robinhood_connected": rh_tokens.exists(), "webull_connected": webull.connected(),
+                "webull_bot": s.broker == "webull" or (ROOT / "config.webull.yaml").exists(),
                 "paper_port": int(os.environ.get("DASHBOARD_PAPER_PORT", 8088)),
-                "robinhood_port": int(os.environ.get("DASHBOARD_ROBINHOOD_PORT", 8089))}
+                "robinhood_port": int(os.environ.get("DASHBOARD_ROBINHOOD_PORT", 8089)),
+                "webull_port": int(os.environ.get("DASHBOARD_WEBULL_PORT", 8090))}
 
     def next_run(s: Settings, clock: dict) -> str:
         hh, mm = map(int, s.schedule.run_time.split(":"))

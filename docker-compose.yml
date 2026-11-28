@@ -59,3 +59,36 @@ services:
     volumes:
       - ./state:/app/state
       - ./config.robinhood.yaml:/app/config.robinhood.yaml
+
+  # ---- Webull bot (starts in Webull's sandbox + shadow mode) ----
+  # Started only with the "webull" profile. update.ps1 turns it on once config.webull.yaml exists.
+  webull-bot:
+    build: .
+    container_name: webull-bot
+    restart: unless-stopped
+    profiles: ["webull"]
+    env_file: .env
+    environment:
+      TZ: America/New_York
+      TRADER_CONFIG: /app/config.webull.yaml
+      TRADER_STATE_DIR: /app/state/webull-bot
+    volumes:
+      - ./state:/app/state
+      - ./config.webull.yaml:/app/config.webull.yaml
+
+  webull-dashboard:
+    build: .
+    container_name: webull-dashboard
+    restart: unless-stopped
+    profiles: ["webull"]
+    command: ["python", "-m", "trader", "dashboard", "--port", "8090"]
+    env_file: .env
+    environment:
+      TZ: America/New_York
+      TRADER_CONFIG: /app/config.webull.yaml
+      TRADER_STATE_DIR: /app/state/webull-bot
+    ports:
+      - "8090:8090"                 # http://localhost:8090
+    volumes:
+      - ./state:/app/state
+      - ./config.webull.yaml:/app/config.webull.yaml

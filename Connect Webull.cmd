@@ -1,5 +1,6 @@
 @echo off
 REM Double-click to connect Webull (VIEW-ONLY) so your Webull holdings show on the dashboard.
+REM For the Webull bot's test-money sandbox, use "Connect Webull sandbox.cmd" instead.
 REM First put WEBULL_APP_KEY and WEBULL_APP_SECRET in .env (see README, "All accounts tab").
 REM The bot loads only Webull's account tools and never places Webull orders.
 cd /d "%~dp0"

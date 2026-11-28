@@ -97,12 +97,12 @@ def run_once(s: Settings, broker, journal: Journal, today: pd.Timestamp | None =
     if s.dry_run:
         for o in res.orders:
             status = "dry_run"
-            if hasattr(broker, "review"):  # Robinhood shadow mode: ask Robinhood to simulate the order
+            if hasattr(broker, "review"):  # shadow mode: ask the broker to simulate/preview the order
                 try:
                     status = "shadow: " + broker.review(o)
                 except Exception as e:
                     status = f"shadow: review failed: {e}"
-                    res.notes.append(f"Robinhood review failed for {o}: {e}")
+                    res.notes.append(f"{s.broker.title()} review failed for {o}: {e}")
             journal.log_order(run_id, o, "", status)
         _alert(s, res, kind)
         return res
@@ -134,9 +134,10 @@ def _finish(s, journal, kind, res, alert=True) -> int:
 
 
 def _alert(s, res: RunResult, kind: str) -> None:
-    if s.broker == "robinhood":
-        mode = "REAL MONEY" if kind == "live" else "shadow, no real orders"
-        lines = [f"🪶 Robinhood ({mode}) — equity ${res.equity:,.2f}"]
+    if s.broker in ("robinhood", "webull"):
+        from .brokers import mode_label
+        icon, name = ("🪶", "Robinhood") if s.broker == "robinhood" else ("🐂", "Webull")
+        lines = [f"{icon} {name} ({mode_label(s)}) — equity ${res.equity:,.2f}"]
     else:
         lines = [f"📈 Paper trader ({kind}) — equity ${res.equity:,.2f}"]
     if res.targets:

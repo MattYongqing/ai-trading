@@ -46,8 +46,8 @@ def cmd_status(s, args):
           f"{snap.equity / snap.last_equity - 1:+.2%} today)" if snap.last_equity else f"Equity ${snap.equity:,.2f}")
     print(f"Cash       ${snap.cash:,.2f}")
     print(f"Market     {'OPEN' if snap.market_open else 'closed'}")
-    from .brokers import is_real_money
-    print(f"Broker     {s.broker}{' — REAL MONEY' if is_real_money(s) else (' (shadow mode)' if s.broker == 'robinhood' else ' (paper)')}")
+    from .brokers import mode_label
+    print(f"Broker     {s.broker} ({mode_label(s)})")
     print(f"Kill sw.   {'ON — ' + kill_file(s.state_dir).read_text().strip() if kill_file(s.state_dir).exists() else 'off'}")
     print(f"Last rebal {j.last_rebalance() or 'never'}   Peak equity ${j.peak_equity():,.2f}")
     print("Positions:")
@@ -238,18 +238,42 @@ def cmd_robinhood(s, args):
 def cmd_webull(s, args):
     """webull login | check: connect Webull (view-only) for the dashboard's All accounts tab."""
     from . import webull
+    env = "sandbox" if args.sandbox else "prod"
     if args.action == "login":
-        if not webull.connected():
-            sys.exit("Add WEBULL_APP_KEY and WEBULL_APP_SECRET to .env first (see .env.example).")
-        print("Requesting a Webull API token. If 2FA is on, approve the request in the Webull app.")
-        code = webull.login()
+        if not webull.connected(env):
+            pre = "WEBULL_SANDBOX_APP_" if env == "sandbox" else "WEBULL_APP_"
+            sys.exit(f"Add {pre}KEY and {pre}SECRET to .env first (see .env.example).")
+        print(f"Requesting a Webull {'SANDBOX ' if env == 'sandbox' else ''}API token. "
+              "If 2FA is on, approve the request in the Webull app.")
+        code = webull.login(environment=env)
         if code:
             sys.exit(f"Webull token request failed (exit {code}). Check the message above.")
-        tools = webull.WebullMCP().tools()
-        print(f"Connected to Webull ({len(tools)} read-only tools). Token saved in {webull.STATE_DIR}")
-        print("Next: python -m trader webull check")
+        tools = webull.WebullMCP(environment=env).tools()
+        print(f"Connected to Webull ({len(tools)} read-only tools). Token saved in {webull.token_dir(env)}")
+        print("Next: python -m trader webull check" + (" --sandbox" if args.sandbox else ""))
         return
+    if args.action == "bot":
+        return _webull_bot_check(s)
     webull.check(verbose=args.raw)
+
+
+def _webull_bot_check(s):
+    """What the Webull bot sees (reads only; places nothing)."""
+    from .brokers import make_broker, mode_label
+    if s.broker != "webull":
+        sys.exit("Use the Webull bot config: python -m trader --config config.webull.yaml webull bot")
+    b = make_broker(s)
+    snap = b.snapshot()
+    a = b._acct or {}
+    print(f"Webull {s.webull.environment.upper()} account …{str(a.get('number') or a.get('id'))[-4:]} "
+          f"({a.get('label') or a.get('type') or 'account'}) — mode: {mode_label(s)}")
+    print(f"Bot money: ${snap.equity:,.2f}  (cash ${snap.cash:,.2f} + strategy ETFs; margin never used)")
+    for sym, mv in sorted(snap.positions.items(), key=lambda kv: -kv[1]):
+        print(f"  bot   {sym:6} ${mv:>10,.2f}")
+    for p in sorted((p for p in b._pos.values() if not p["managed"]), key=lambda p: -(p["market_value"] or 0)):
+        print(f"  yours {p['symbol']:6} ${(p['market_value'] or 0):>10,.2f}  (never traded by the bot)")
+    print(f"Caps: ${s.webull.max_order_usd:,.0f}/order, ${s.webull.max_day_usd:,.0f}/day of buys. "
+          f"Webull will only accept orders for: {', '.join(sorted(b.strategy_symbols()))}")
 
 
 def cmd_dashboard(s, args):
@@ -289,8 +313,9 @@ def main(argv=None):
     rh = sub.add_parser("robinhood", help="connect / inspect the Robinhood Agentic account")
     rh.add_argument("action", choices=["login", "check"])
     rh.add_argument("--raw", action="store_true", help="also print raw replies")
-    wb = sub.add_parser("webull", help="connect / inspect Webull (view-only)")
-    wb.add_argument("action", choices=["login", "check"])
+    wb = sub.add_parser("webull", help="connect / inspect Webull (login, check = all holdings, bot = what the bot sees)")
+    wb.add_argument("action", choices=["login", "check", "bot"])
+    wb.add_argument("--sandbox", action="store_true", help="use the sandbox keys (test money)")
     wb.add_argument("--raw", action="store_true", help="also print raw replies")
     d = sub.add_parser("dashboard", help="web dashboard")
     d.add_argument("--host", default="0.0.0.0")

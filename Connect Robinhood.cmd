@@ -7,6 +7,7 @@ if not exist .venv\Scripts\python.exe (
   python -m venv .venv
 )
 echo Installing/updating packages...
+.venv\Scripts\python.exe -m pip --version >nul 2>nul || .venv\Scripts\python.exe -m ensurepip --upgrade >nul
 .venv\Scripts\python.exe -m pip install -q -r requirements.txt
 if not exist config.robinhood.yaml copy config.robinhood.example.yaml config.robinhood.yaml >nul
 echo.

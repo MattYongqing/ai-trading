@@ -7,7 +7,7 @@ if exist .venv rmdir /s /q .venv
 where uv >nul 2>nul
 if %errorlevel%==0 (
   echo Building .venv with uv ^(downloads Python 3.11 if needed^)...
-  uv venv .venv --python 3.11 || goto :fail
+  uv venv .venv --python 3.11 --seed || goto :fail
   uv pip install --python .venv\Scripts\python.exe -r requirements.txt || goto :fail
   goto :ok
 )
@@ -19,6 +19,7 @@ if %errorlevel%==0 (
   python -m venv .venv
 )
 if not exist .venv\Scripts\python.exe goto :nopython
+.venv\Scripts\python.exe -m pip --version >nul 2>nul || .venv\Scripts\python.exe -m ensurepip --upgrade >nul
 .venv\Scripts\python.exe -m pip install -q --upgrade pip
 .venv\Scripts\python.exe -m pip install -r requirements.txt || goto :fail
 :ok

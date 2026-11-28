@@ -108,7 +108,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "git pull failed: local code files were edited. Run 'git status' to see which." }
     }
     if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
-    if (Test-Path .venv) { & .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt }
+    if (Test-Path .venv\Scripts\python.exe) {
+        # uv-made environments have no pip; add it, and never let a broken .venv stop the update
+        & .\.venv\Scripts\python.exe -m pip --version *> $null
+        if ($LASTEXITCODE -ne 0) { & .\.venv\Scripts\python.exe -m ensurepip --upgrade *> $null }
+        & .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Log "Note: couldn't update .venv packages (run 'Fix Python env.cmd'); Docker update continues." }
+    }
 
     if (-not (Wait-Docker)) { throw "Docker Desktop is not running and could not be started" }
     docker compose up -d --build --force-recreate 2>&1 | Out-Null

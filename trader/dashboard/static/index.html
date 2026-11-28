@@ -489,8 +489,15 @@ function renderHeader(){
   $("#marketPill").className = "pill " + (S.clock.is_open ? "ok" : "");
   $("#marketPill").textContent = S.clock.is_open ? "● Market open" : "Market closed";
   $("#liveDot").classList.toggle("off", !S.clock.is_open);
-  $("#modePill").textContent = S.dry_run ? "PAPER · DRY RUN" : "PAPER";
-  $("#modePill").className = "pill " + (S.dry_run ? "warn" : "ok");
+  if(S.broker === "robinhood"){
+    $("#modePill").textContent = S.real_money ? "ROBINHOOD · REAL MONEY" : "ROBINHOOD · SHADOW (no real orders)";
+    $("#modePill").className = "pill " + (S.real_money ? "bad" : "warn");
+    document.title = (S.real_money ? "💵 " : "") + "Robinhood Trader";
+    document.querySelector(".brand").lastChild.textContent = "Robinhood Trader";
+  } else {
+    $("#modePill").textContent = S.dry_run ? "PAPER · DRY RUN" : "PAPER";
+    $("#modePill").className = "pill " + (S.dry_run ? "warn" : "ok");
+  }
   $("#controls").innerHTML = S.kill ? `<button class="btn" id="bResume">▶ Resume trading</button>` : `<button class="btn danger" id="bKill">■ Kill switch</button>`;
   if(S.kill) $("#bResume").onclick = resume; else $("#bKill").onclick = kill;
   const kb = $("#killBanner"); kb.style.display = S.kill ? "block" : "none"; kb.textContent = S.kill ? "🛑 Trading is stopped. " + S.kill : "";

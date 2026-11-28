@@ -73,8 +73,8 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
 
     def b():
         if state["broker"] is None:
-            from ..broker import AlpacaBroker
-            state["broker"] = AlpacaBroker(settings())
+            from ..brokers import make_broker
+            state["broker"] = make_broker(settings())
         return state["broker"]
 
     def closes_for(s: Settings, days: int, ttl: int = 900) -> pd.DataFrame:
@@ -98,9 +98,10 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
     @app.get("/api/state", dependencies=[Depends(auth)])
     def api_state():
         s = settings()
-        acct = cache.get("acct", 10, lambda: b().account())
+        fast = 60 if s.broker == "robinhood" else 10  # be gentle with Robinhood's server
+        acct = cache.get("acct", fast, lambda: b().account())
         clock = cache.get("clock", 30, lambda: b().clock())
-        positions = cache.get("pos", 10, lambda: b().positions_detail())
+        positions = cache.get("pos", fast, lambda: b().positions_detail())
         j = Journal(s.state_dir)
         runs = [r for r in j.recent_runs(30) if r["kind"] in ("live", "dry")][:1]
         last_targets = runs[0]["targets"] if runs else {}
@@ -137,7 +138,8 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             "invested": sum(p["market_value"] or 0 for p in positions),
             "unrealized_pl": sum(p["unrealized_pl"] or 0 for p in positions),
             "kill": kill_file(s.state_dir).read_text().strip() if kill_file(s.state_dir).exists() else None,
-            "dry_run": s.dry_run, "next_run": next_run(s, clock),
+            "dry_run": s.dry_run, "next_run": next_run(s, clock), "broker": s.broker,
+            "real_money": s.broker == "robinhood" and s.robinhood.live_orders and not s.dry_run,
             "last_run": runs[0] if runs else None, "last_rebalance": j.last_rebalance(),
             "last_orders": last_orders, "start_equity": start_equity, "risk_halt": s.risk.drawdown_halt_pct,
             "peak_equity": peak, "drawdown": eq / peak - 1 if peak else 0,
@@ -188,7 +190,14 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             raise HTTPException(400, "bad period")
         hist = cache.get(("hist", period), 60 if period in ("1D", "1W") else 600,
                          lambda: b().portfolio_history(period, tf))
-        return {"period": period, "points": [[t * 1000, e] for t, e in hist]}
+        if hist:
+            return {"period": period, "points": [[t * 1000, e] for t, e in hist]}
+        # brokers without portfolio history (Robinhood): use the bot's own daily equity journal
+        days = {"1D": 2, "1W": 7, "1M": 31, "3M": 92, "1A": 366, "all": 100000}[period]
+        cutoff = (datetime.now(NY) - timedelta(days=days)).date().isoformat()
+        pts = [[int(pd.Timestamp(d).tz_localize(NY).timestamp() * 1000), e]
+               for d, e in Journal(settings().state_dir).equity_series() if d >= cutoff]
+        return {"period": period, "points": pts}
 
     @app.get("/api/activity", dependencies=[Depends(auth)])
     def api_activity():

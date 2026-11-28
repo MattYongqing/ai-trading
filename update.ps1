@@ -53,6 +53,12 @@ function Wait-Docker {
     return $false
 }
 
+# Robinhood services run only after you've connected Robinhood (Connect Robinhood.cmd).
+if (Test-Path (Join-Path $PSScriptRoot "state\robinhood\robinhood_oauth.json")) {
+    $env:COMPOSE_PROFILES = "robinhood"
+    if (-not (Test-Path config.robinhood.yaml)) { Copy-Item config.robinhood.example.yaml config.robinhood.yaml }
+}
+
 try {
     # Don't restart the bot while it might be trading (9:25 am - 4:05 pm ET on weekdays).
     $et = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId((Get-Date), "Eastern Standard Time")
@@ -84,7 +90,8 @@ try {
                 if ($LASTEXITCODE -eq 0) { Set-Content $envHashFile $envHash; Log ".env changed; containers restarted."; Notify "Paper trader restarted with updated .env settings." }
             } else {
                 $running = docker compose ps --status running --services 2>$null
-                if (-not ($running -match "papertrader")) { Log "Containers not running; starting them."; docker compose up -d 2>&1 | Out-Null }
+                $wanted = @("papertrader") + $(if ($env:COMPOSE_PROFILES -eq "robinhood") { @("robinhood-bot") } else { @() })
+                if (($wanted | Where-Object { -not ($running -match $_) }).Count -gt 0) { Log "Containers not running; starting them."; docker compose up -d 2>&1 | Out-Null }
             }
         }
         Log "Up to date ($($local.Substring(0,7)))."

@@ -117,6 +117,40 @@ through your tunnel. Don't expose port 8088 directly to the internet.
 To try the dashboard with fake data (no Alpaca keys): `python tests/demo_dashboard.py`, then
 open http://localhost:8099 (user `matt`, password `demo`).
 
+## Robinhood (real money, optional)
+
+The same strategy engine can run your **Robinhood Agentic account** through Robinhood's official
+Agentic Trading MCP server (`https://agent.robinhood.com/mcp/trading`). This is **real money**, so it starts
+in **shadow mode**: every day it reads the Agentic account, plans the trades, and asks Robinhood to
+*simulate* each one (`review_equity_order`), but places nothing. You get the same Telegram alerts
+(labelled 🪶 Robinhood) and a separate dashboard at `http://localhost:8089`.
+
+**Connect it:** double-click **`Connect Robinhood.cmd`**. It installs the packages, opens a Robinhood
+sign-in in your browser (OAuth; the bot never sees your password), prints what it can see
+(`robinhood check`), and starts the Robinhood bot and dashboard in Docker. The login tokens are saved in
+`state\robinhood\robinhood_oauth.json`. Keep that file private: it's out of git and never leaves your PC.
+
+**Settings:** `config.robinhood.yaml` (or the Settings tab on the :8089 dashboard). Turbo is **off** there by
+default.
+
+**Safety layers:**
+1. Shadow mode until `robinhood.live_orders: true` (and `dry_run: false`).
+2. `max_order_usd` (per buy) and `max_day_usd` (total buys per day) hard caps. Sells are never capped, so
+   the bot can always get out.
+3. Every real order is simulated first; anything Robinhood flags as an error is not sent.
+4. Robinhood's own **Trade Approvals** setting can require your tap in the app for each order. Keep it on
+   at first.
+5. Orders can only ever touch the Agentic account (Robinhood enforces this). Positions in your other
+   Robinhood accounts are ignored.
+6. Same kill switch, daily-loss pause and drawdown halt as the paper bot.
+
+**Going live (your decision):** watch shadow mode for a while, fund the Agentic account with an amount you
+can afford to lose, set `live_orders: true`, and keep Trade Approvals on until you trust it.
+
+Command line (from this folder, with the venv active):
+`python -m trader --config config.robinhood.yaml robinhood login | check [--raw]`, plus the usual
+`status`, `run --dry-run`, and so on with the same `--config`.
+
 ## Updating
 
 The code lives at https://github.com/MattYongqing/ai-trading.

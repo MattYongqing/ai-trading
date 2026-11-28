@@ -25,3 +25,37 @@ services:
     volumes:
       - ./state:/app/state
       - ./config.yaml:/app/config.yaml
+
+  # ---- Robinhood Agentic account (REAL MONEY; shadow mode until live_orders: true) ----
+  # Started only with the "robinhood" profile. update.ps1 turns it on automatically once
+  # you have connected Robinhood (double-click "Connect Robinhood.cmd").
+  robinhood-bot:
+    build: .
+    container_name: robinhood-bot
+    restart: unless-stopped
+    profiles: ["robinhood"]
+    env_file: .env
+    environment:
+      TZ: America/New_York
+      TRADER_CONFIG: /app/config.robinhood.yaml
+      TRADER_STATE_DIR: /app/state/robinhood
+    volumes:
+      - ./state:/app/state
+      - ./config.robinhood.yaml:/app/config.robinhood.yaml
+
+  robinhood-dashboard:
+    build: .
+    container_name: robinhood-dashboard
+    restart: unless-stopped
+    profiles: ["robinhood"]
+    command: ["python", "-m", "trader", "dashboard", "--port", "8089"]
+    env_file: .env
+    environment:
+      TZ: America/New_York
+      TRADER_CONFIG: /app/config.robinhood.yaml
+      TRADER_STATE_DIR: /app/state/robinhood
+    ports:
+      - "8089:8089"                 # http://localhost:8089
+    volumes:
+      - ./state:/app/state
+      - ./config.robinhood.yaml:/app/config.robinhood.yaml

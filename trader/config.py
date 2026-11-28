@@ -64,6 +64,17 @@ class TurboConfig:
 
 
 @dataclass
+class RobinhoodConfig:
+    """Real-money Robinhood Agentic account. Orders are placed only when live_orders is true
+    AND dry_run is false. Otherwise the bot runs in shadow mode: it plans each trade and checks
+    it with Robinhood's order simulator (review_equity_order), but places nothing."""
+    live_orders: bool = False
+    account_number: str = ""          # blank = auto-detect the Agentic account
+    max_order_usd: float = 1000.0     # hard cap per order
+    max_day_usd: float = 3000.0       # hard cap on total buys + sells per day
+
+
+@dataclass
 class ScheduleConfig:
     run_time: str = "15:45"              # America/New_York, trading days only
     report_day: str = "fri"              # weekly Telegram report after the run
@@ -74,8 +85,10 @@ class Settings:
     strategy: StrategyConfig = field(default_factory=StrategyConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     turbo: TurboConfig = field(default_factory=TurboConfig)
+    robinhood: RobinhoodConfig = field(default_factory=RobinhoodConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     data_feed: str = "sip"               # free plan allows SIP history older than 15 min
+    broker: str = "alpaca"               # alpaca (paper) | robinhood (real money, Agentic account)
     dry_run: bool = False                # compute orders, never submit
     state_dir: Path = ROOT / "state"
     api_key: str = ""
@@ -100,15 +113,17 @@ def _fill(cls, data: dict | None):
 def parse_raw(raw: dict | None) -> Settings:
     """Build + validate Settings from a config.yaml-shaped dict (no secrets, no disk)."""
     raw = raw or {}
-    unknown = set(raw) - {"strategy", "risk", "turbo", "schedule", "data_feed", "dry_run", "state_dir"}
+    unknown = set(raw) - {"strategy", "risk", "turbo", "robinhood", "schedule", "data_feed", "dry_run", "state_dir", "broker"}
     if unknown:
         raise ValueError(f"Unknown top-level keys: {sorted(unknown)}")
     s = Settings(
         strategy=_fill(StrategyConfig, raw.get("strategy")),
         risk=_fill(RiskConfig, raw.get("risk")),
         turbo=_fill(TurboConfig, raw.get("turbo")),
+        robinhood=_fill(RobinhoodConfig, raw.get("robinhood")),
         schedule=_fill(ScheduleConfig, raw.get("schedule")),
     )
+    s.broker = str(raw.get("broker", s.broker)).lower()
     s.data_feed = raw.get("data_feed", s.data_feed)
     s.dry_run = bool(raw.get("dry_run", s.dry_run))
     if "state_dir" in raw:
@@ -132,6 +147,9 @@ def load_settings(config_path_: str | Path | None = None) -> Settings:
     s = parse_raw(raw)
     if os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes"):
         s.dry_run = True
+    s.broker = os.environ.get("TRADER_BROKER", s.broker).lower()
+    if s.broker == "robinhood" and "state_dir" not in raw:
+        s.state_dir = ROOT / "state" / "robinhood"   # keep Robinhood's journal and login separate from paper
     s.state_dir = Path(os.environ.get("TRADER_STATE_DIR", s.state_dir))
     s.state_dir.mkdir(parents=True, exist_ok=True)
     s.api_key = os.environ.get("ALPACA_API_KEY", "")
@@ -144,16 +162,18 @@ def load_settings(config_path_: str | Path | None = None) -> Settings:
 def to_dict(s: Settings) -> dict:
     """The editable part of Settings, shaped like config.yaml."""
     return {
-        "dry_run": s.dry_run, "data_feed": s.data_feed,
+        "broker": s.broker, "dry_run": s.dry_run, "data_feed": s.data_feed,
         "strategy": asdict(s.strategy), "risk": asdict(s.risk), "turbo": asdict(s.turbo),
-        "schedule": asdict(s.schedule),
+        "robinhood": asdict(s.robinhood), "schedule": asdict(s.schedule),
     }
 
 
 def coerce(raw: dict) -> dict:
     """Fix types coming from a web form (numbers as strings, symbol lists, etc.)."""
-    out = {"dry_run": bool(raw.get("dry_run", False)), "data_feed": str(raw.get("data_feed", "sip"))}
-    types = {"strategy": StrategyConfig, "risk": RiskConfig, "turbo": TurboConfig, "schedule": ScheduleConfig}
+    out = {"broker": str(raw.get("broker", "alpaca")).lower(), "dry_run": bool(raw.get("dry_run", False)),
+           "data_feed": str(raw.get("data_feed", "sip"))}
+    types = {"strategy": StrategyConfig, "risk": RiskConfig, "turbo": TurboConfig, "robinhood": RobinhoodConfig,
+             "schedule": ScheduleConfig}
     for sect, cls in types.items():
         defaults, given, sec = asdict(cls()), raw.get(sect) or {}, {}
         for k, v in given.items():
@@ -229,6 +249,11 @@ def validate(s: Settings) -> None:
             raise ValueError(f"risk.{name} must be between 0 and 1")
     if r.max_orders_per_run < 1 or r.min_trade_usd < 0 or r.max_data_age_days < 1:
         raise ValueError("max_orders_per_run and max_data_age_days must be >= 1, min_trade_usd >= 0")
+    if s.broker not in ("alpaca", "robinhood"):
+        raise ValueError("broker must be alpaca or robinhood")
+    rh = s.robinhood
+    if rh.max_order_usd <= 0 or rh.max_day_usd < rh.max_order_usd:
+        raise ValueError("robinhood: max_order_usd must be > 0 and max_day_usd >= max_order_usd")
     t = s.turbo
     if not 0 < t.allocation <= 1:
         raise ValueError("turbo.allocation must be between 0 and 1 (e.g. 0.5 = half the account)")

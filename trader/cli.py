@@ -19,9 +19,9 @@ NY = ZoneInfo("America/New_York")
 log = logging.getLogger("trader")
 
 
-def _broker(s):
-    from .broker import AlpacaBroker
-    return AlpacaBroker(s)
+def _broker(s, interactive=False):
+    from .brokers import make_broker
+    return make_broker(s, interactive=interactive)
 
 
 def cmd_run(s, args):
@@ -46,6 +46,8 @@ def cmd_status(s, args):
           f"{snap.equity / snap.last_equity - 1:+.2%} today)" if snap.last_equity else f"Equity ${snap.equity:,.2f}")
     print(f"Cash       ${snap.cash:,.2f}")
     print(f"Market     {'OPEN' if snap.market_open else 'closed'}")
+    from .brokers import is_real_money
+    print(f"Broker     {s.broker}{' — REAL MONEY' if is_real_money(s) else (' (shadow mode)' if s.broker == 'robinhood' else ' (paper)')}")
     print(f"Kill sw.   {'ON — ' + kill_file(s.state_dir).read_text().strip() if kill_file(s.state_dir).exists() else 'off'}")
     print(f"Last rebal {j.last_rebalance() or 'never'}   Peak equity ${j.peak_equity():,.2f}")
     print("Positions:")
@@ -175,8 +177,8 @@ def cmd_daemon(s, args):
         try:
             if (now.hour * 60 + now.minute >= hh * 60 + mm and today != closed_day
                     and not j.ran_today(today)):
-                clock = b.trading.get_clock()
-                if not clock.is_open:
+                clock_open = b.clock()["is_open"]
+                if not clock_open:
                     closed_day = today
                 else:
                     run_once(s, b, j)
@@ -187,6 +189,48 @@ def cmd_daemon(s, args):
             notify.send(s, f"⚠️ Paper trader run failed: {e}")
             time.sleep(600)  # don't hammer on repeated failures
         time.sleep(30)
+
+
+def cmd_robinhood(s, args):
+    """robinhood login | check: connect the Agentic account and show what the bot sees."""
+    from .robinhood.broker import RobinhoodBroker, find_list, is_agentic, pick
+    from .robinhood.mcp_client import RobinhoodMCP
+    mcp = RobinhoodMCP(s.state_dir, interactive=(args.action == "login"))
+    if args.action == "login":
+        tools = mcp.tools()
+        print(f"Connected to Robinhood. {len(tools)} tools available. Tokens saved in {mcp.storage.path}")
+        print("Next: python -m trader robinhood check")
+        return
+    import json as _json
+    tools = mcp.tools()
+    print("== Tools and their inputs")
+    for name, t in sorted(tools.items()):
+        props = t["input_schema"].get("properties", {})
+        req = set(t["input_schema"].get("required", []))
+        fields = ", ".join(f"{k}{'*' if k in req else ''}:{v.get('type', '?')}{'=' + '|'.join(map(str, v['enum'])) if v.get('enum') else ''}"
+                           for k, v in props.items())
+        print(f"  {name}({fields})")
+    rb = RobinhoodBroker(s, mcp=mcp)
+    print("\n== Accounts (numbers shortened)")
+    for a in find_list(mcp.call("get_accounts"), "accounts", "results"):
+        no = str(pick(a, "account_number", "number", "id", default="?"))
+        print(f"  ...{no[-4:]}  type={pick(a, 'type', 'account_type', default='?')}  name={pick(a, 'nickname', 'name', default='')}"
+              f"  agentic={'yes' if is_agentic(a) else 'no'}")
+    try:
+        snap = rb.snapshot()
+        print(f"\n== Agentic account ...{str(rb._acct_no)[-4:]}: equity ${snap.equity:,.2f}, cash ${snap.cash:,.2f}")
+        for sym, mv in snap.positions.items():
+            print(f"  {sym:6} ${mv:,.2f}")
+    except Exception as e:
+        print("\n!! Could not read the Agentic account:", e)
+    if args.raw:
+        print("\n== Raw replies (for troubleshooting)")
+        for tool in ("get_accounts", "get_equity_positions", "get_portfolio"):
+            try:
+                print(f"-- {tool}:\n" + _json.dumps(mcp.call(tool), indent=1, default=str)[:3000])
+            except Exception as e:
+                print(f"-- {tool}: {e}")
+    print("\nMode:", "LIVE (real orders)" if (s.robinhood.live_orders and not s.dry_run) else "SHADOW (plans + simulates, places nothing)")
 
 
 def cmd_dashboard(s, args):
@@ -223,6 +267,9 @@ def main(argv=None):
     rp = sub.add_parser("report", help="weekly summary")
     rp.add_argument("--send", action="store_true", help="also send to Telegram")
     sub.add_parser("daemon", help="run on schedule forever (for Docker)")
+    rh = sub.add_parser("robinhood", help="connect / inspect the Robinhood Agentic account")
+    rh.add_argument("action", choices=["login", "check"])
+    rh.add_argument("--raw", action="store_true", help="also print raw replies")
     d = sub.add_parser("dashboard", help="web dashboard")
     d.add_argument("--host", default="0.0.0.0")
     d.add_argument("--port", type=int, default=8088)
@@ -231,7 +278,8 @@ def main(argv=None):
     s = load_settings(args.config)
     {"run": cmd_run, "status": cmd_status, "backtest": cmd_backtest, "kill": cmd_kill,
      "resume": cmd_resume, "report": cmd_report, "daemon": cmd_daemon,
-     "dashboard": cmd_dashboard, "walkforward": cmd_walkforward}[args.cmd](s, args)
+     "dashboard": cmd_dashboard, "walkforward": cmd_walkforward,
+     "robinhood": cmd_robinhood}[args.cmd](s, args)
 
 
 if __name__ == "__main__":

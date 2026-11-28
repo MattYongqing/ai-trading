@@ -33,6 +33,10 @@ def run_once(s: Settings, broker, journal: Journal, today: pd.Timestamp | None =
     snap = broker.snapshot()
     res = RunResult(traded=False, rebalanced=False, equity=snap.equity)
 
+    if snap.last_equity == snap.equity:  # broker didn't report yesterday's close (Robinhood): use our journal
+        prev = [e for d, e in journal.equity_series() if d < today.date().isoformat()]
+        if prev:
+            snap.last_equity = prev[-1]
     journal.record_equity(today.date().isoformat(), snap.equity)
     if snap.account_status.upper().split(".")[-1] != "ACTIVE":
         res.notes.append(f"Account status is {snap.account_status}; not trading.")
@@ -92,7 +96,14 @@ def run_once(s: Settings, broker, journal: Journal, today: pd.Timestamp | None =
     run_id = _finish(s, journal, kind, res, alert=False)
     if s.dry_run:
         for o in res.orders:
-            journal.log_order(run_id, o, "", "dry_run")
+            status = "dry_run"
+            if hasattr(broker, "review"):  # Robinhood shadow mode: ask Robinhood to simulate the order
+                try:
+                    status = "shadow: " + broker.review(o)
+                except Exception as e:
+                    status = f"shadow: review failed: {e}"
+                    res.notes.append(f"Robinhood review failed for {o}: {e}")
+            journal.log_order(run_id, o, "", status)
         _alert(s, res, kind)
         return res
 
@@ -123,7 +134,11 @@ def _finish(s, journal, kind, res, alert=True) -> int:
 
 
 def _alert(s, res: RunResult, kind: str) -> None:
-    lines = [f"📈 Paper trader ({kind}) — equity ${res.equity:,.2f}"]
+    if s.broker == "robinhood":
+        mode = "REAL MONEY" if kind == "live" else "shadow, no real orders"
+        lines = [f"🪶 Robinhood ({mode}) — equity ${res.equity:,.2f}"]
+    else:
+        lines = [f"📈 Paper trader ({kind}) — equity ${res.equity:,.2f}"]
     if res.targets:
         lines.append("Targets: " + ", ".join(f"{k} {v:.0%}" for k, v in sorted(res.targets.items(), key=lambda kv: -kv[1])))
     lines += [str(o) for o in res.orders]

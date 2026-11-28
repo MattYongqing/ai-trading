@@ -7,7 +7,7 @@ from trader.broker import AccountSnapshot
 from trader.config import RiskConfig, Settings, StrategyConfig, validate
 from trader.engine import run_once
 from trader.journal import Journal
-from trader.risk import cap_weights, check_gates, kill_file, plan_orders
+from trader.risk import Order, cap_weights, check_gates, kill_file, plan_orders
 from trader.strategy import is_rebalance_day, target_weights
 
 UNIVERSE = ["SPY", "QQQ", "IWM", "EFA", "EEM", "VNQ", "TLT", "IEF", "GLD", "DBC"]
@@ -484,3 +484,131 @@ def test_backtest_with_turbo(tmp_path):
     assert r1.weights["TQQQ"].max() <= 0.5 * 0.98 + 0.03   # sleeve cap (plus a little drift)
     assert (r1.weights.sum(axis=1) <= 1 + 1e-9).all()
     assert r1.stats["volatility"] > r0.stats["volatility"]  # leverage adds risk
+
+
+# ---------- Robinhood (fake MCP server; real account never touched) ----------
+
+class FakeRH:
+    SCHEMAS = {
+        "get_accounts": {}, "get_equity_positions": {"account_number": {"type": "string"}},
+        "get_equity_quotes": {"symbols": {"type": "array"}}, "get_equity_orders": {"account_number": {"type": "string"}},
+        "review_equity_order": {}, "cancel_equity_order": {"order_id": {"type": "string"}},
+        "place_equity_order": {"side": {"type": "string", "enum": ["buy", "sell"]}, "symbol": {"type": "string"},
+                               "order_type": {"type": "string", "enum": ["market", "limit"]}, "amount": {"type": "number"},
+                               "quantity": {"type": "number"}, "time_in_force": {"type": "string", "enum": ["gfd", "gtc"]}},
+    }
+
+    def __init__(self, review=None):
+        self.calls, self.review_reply = [], review or {"estimated_cost": 1}
+
+    def params_of(self, tool):
+        return self.SCHEMAS.get(tool, {})
+
+    def tools(self):
+        return {k: {"input_schema": {"properties": v}} for k, v in self.SCHEMAS.items()}
+
+    def call(self, tool, args=None):
+        self.calls.append((tool, dict(args or {})))
+        if tool == "get_accounts":
+            return {"accounts": [{"account_number": "5QR11111", "type": "individual", "equity": "50000"},
+                                 {"account_number": "AG777777", "type": "agentic", "nickname": "Agentic",
+                                  "equity": "5000.00", "cash": "1200.00"}]}
+        if tool == "get_equity_positions":
+            return {"data": [{"symbol": "SPY", "quantity": "3", "account_number": "AG777777", "market_value": "1800"},
+                             {"symbol": "AAPL", "quantity": "10", "account_number": "5QR11111", "market_value": "2000"},
+                             {"symbol": "TQQQ", "quantity": "20", "account_number": "AG777777"}]}
+        if tool == "get_equity_quotes":
+            return [{"symbol": "TQQQ", "last_trade_price": "100.0"}]
+        if tool == "review_equity_order":
+            return self.review_reply
+        if tool == "place_equity_order":
+            return {"id": f"ord{len(self.calls)}", "state": "queued"}
+        if tool == "get_equity_orders":
+            return [{"id": "o1", "state": "queued"}, {"id": "o2", "state": "filled"}]
+        return {}
+
+
+class FakeData:
+    def clock(self):
+        return {"is_open": True}
+
+    def daily_closes(self, symbols, days, end=None):
+        return with_tqqq(synthetic_closes(trends={"QQQ": 0.002, "GLD": 0.0015, "SPY": 0.001}))[symbols]
+
+
+def rh_settings(tmp_path, live=False):
+    s = settings(tmp_path)
+    s.broker = "robinhood"
+    s.robinhood.live_orders = live
+    s.robinhood.max_order_usd, s.robinhood.max_day_usd = 2000, 4000
+    return s
+
+
+def test_rh_finds_agentic_account_and_ignores_other_accounts(tmp_path):
+    from trader.robinhood.broker import RobinhoodBroker
+    rb = RobinhoodBroker(rh_settings(tmp_path), mcp=FakeRH(), data=FakeData())
+    snap = rb.snapshot()
+    assert rb._acct_no == "AG777777" and snap.equity == 5000 and snap.cash == 1200
+    assert snap.positions == {"SPY": 1800.0, "TQQQ": 2000.0}   # AAPL is in another account; TQQQ priced via quote
+    assert ("get_equity_positions", {"account_number": "AG777777"}) in rb.mcp.calls
+
+
+def test_rh_shadow_mode_never_places_orders(tmp_path):
+    from trader.brokers import make_broker
+    from trader.robinhood.broker import RobinhoodBroker
+    s = rh_settings(tmp_path, live=False)
+    make_broker(s)                       # factory forces dry_run for shadow mode
+    assert s.dry_run
+    fake = FakeRH()
+    rb = RobinhoodBroker(s, mcp=fake, data=FakeData())
+    res = run_once(s, rb, Journal(tmp_path), today=pd.Timestamp("2026-11-27"))
+    assert res.orders and not any(t == "place_equity_order" for t, _ in fake.calls)
+    assert any(t == "review_equity_order" for t, _ in fake.calls)   # each planned order simulated
+    statuses = [o["status"] for o in Journal(tmp_path).recent_orders()]
+    assert statuses and all(st.startswith("shadow") for st in statuses)
+
+
+def test_rh_live_order_args_and_caps(tmp_path):
+    from trader.robinhood.broker import RobinhoodBroker
+    fake = FakeRH()
+    rb = RobinhoodBroker(rh_settings(tmp_path, live=True), mcp=fake, data=FakeData())
+    rb.snapshot()
+    assert rb.submit(Order("GLD", "buy", 1500.0)).startswith("ord")
+    place = [a for t, a in fake.calls if t == "place_equity_order"][-1]
+    assert place == {"symbol": "GLD", "side": "buy", "order_type": "market", "time_in_force": "gfd", "amount": 1500.0}
+    with pytest.raises(RuntimeError, match="max_order_usd"):
+        rb.submit(Order("GLD", "buy", 2500.0))
+    rb.submit(Order("IEF", "buy", 1900.0))
+    with pytest.raises(RuntimeError, match="max_day_usd"):
+        rb.submit(Order("EFA", "buy", 1000.0))          # 1500 + 1900 + 1000 > 4000
+    # selling is never capped, and a full exit sells the exact share count
+    rb.submit(Order("TQQQ", "sell", 9000.0, close_all=True))
+    sell = [a for t, a in fake.calls if t == "place_equity_order"][-1]
+    assert sell["quantity"] == 20 and "amount" not in sell
+
+
+def test_rh_review_block_stops_order(tmp_path):
+    from trader.robinhood.broker import RobinhoodBroker
+    fake = FakeRH(review={"errors": ["insufficient buying power"]})
+    rb = RobinhoodBroker(rh_settings(tmp_path, live=True), mcp=fake, data=FakeData())
+    with pytest.raises(RuntimeError, match="blocked"):
+        rb.submit(Order("GLD", "buy", 500.0))
+    assert not any(t == "place_equity_order" for t, _ in fake.calls)
+
+
+def test_rh_parse_result_unwraps_data():
+    from types import SimpleNamespace
+    from trader.robinhood.mcp_client import parse_result
+    r = SimpleNamespace(structuredContent=None, content=[SimpleNamespace(type="text", text='{"data": {"x": 1}, "guide": "..."}')])
+    assert parse_result(r) == {"x": 1}
+
+
+def test_config_robinhood_section_roundtrip(tmp_path):
+    from trader.config import load_settings, save_config, to_dict
+    cfg = tmp_path / "c.yaml"
+    raw = to_dict(load_settings(cfg)); raw["broker"] = "robinhood"; raw["robinhood"]["max_order_usd"] = "500"
+    s = save_config(raw, cfg)
+    assert s.broker == "robinhood" and s.robinhood.max_order_usd == 500.0 and not s.robinhood.live_orders
+    raw["robinhood"]["max_day_usd"] = 100   # below per-order cap
+    with pytest.raises(ValueError):
+        save_config(raw, cfg)

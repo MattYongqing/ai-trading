@@ -200,6 +200,91 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             out["_turbo_sma"] = [None if pd.isna(v) else round(float(v), 4) for v in sm.reindex(closes[tsym].iloc[-days:].index).values]
         return {"sma_window": n, "series": out}
 
+    @app.get("/api/stock/{symbol}", dependencies=[Depends(auth)])
+    def api_stock(symbol: str):
+        """One stock or ETF: ~5 years of prices, returns, 52-week range, trend, and what the bot thinks of it."""
+        import re
+        sym = symbol.upper().strip()
+        if not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", sym):
+            raise HTTPException(400, "Not a valid ticker")
+        s = settings()
+        try:
+            raw = cache.get(("stock", sym), 900, lambda: b().daily_closes([sym], 1300))
+        except Exception as e:
+            raise HTTPException(404, f"No price history for {sym} ({type(e).__name__})")
+        if sym not in raw.columns or raw[sym].dropna().empty:
+            raise HTTPException(404, f"No price history for {sym}")
+        px = raw[sym].dropna()
+        last = float(px.iloc[-1])
+        sma50, sma200 = px.rolling(50).mean(), px.rolling(200).mean()
+
+        def ret(n):
+            return float(last / px.iloc[-n - 1] - 1) if len(px) > n else None
+
+        def cagr(years):
+            n = int(252 * years)
+            return float((last / px.iloc[-n - 1]) ** (1 / years) - 1) if len(px) > n else None
+        y = px[px.index >= pd.Timestamp(px.index[-1].year, 1, 1)]
+        prior = px[px.index < pd.Timestamp(px.index[-1].year, 1, 1)]
+        yr = px.iloc[-252:]
+        rets = px.pct_change().dropna()
+        dd1 = yr / yr.cummax() - 1
+        stats = {
+            "last_close": last, "last_date": px.index[-1].date().isoformat(),
+            "prev_close": float(px.iloc[-2]) if len(px) > 1 else None,
+            "returns": {"1W": ret(5), "1M": ret(21), "3M": ret(63), "6M": ret(126),
+                        "YTD": float(last / prior.iloc[-1] - 1) if len(prior) and len(y) else None,
+                        "1Y": ret(252), "3Y/yr": cagr(3), "5Y/yr": cagr(5)},
+            "hi52": float(yr.max()), "lo52": float(yr.min()), "off_high": float(last / yr.max() - 1),
+            "sma50": None if pd.isna(sma50.iloc[-1]) else float(sma50.iloc[-1]),
+            "sma200": None if pd.isna(sma200.iloc[-1]) else float(sma200.iloc[-1]),
+            "vol_1m": float(rets.iloc[-21:].std() * 252 ** 0.5) if len(rets) > 21 else None,
+            "vol_1y": float(rets.iloc[-252:].std() * 252 ** 0.5) if len(rets) > 60 else None,
+            "max_dd_1y": float(dd1.min()),
+            "best_day_1y": float(rets.iloc[-252:].max()), "worst_day_1y": float(rets.iloc[-252:].min()),
+        }
+        # live price (free IEX feed) and company name, when the data source offers them
+        alp = b() if hasattr(b(), "trading") else getattr(b(), "data", None)
+        live, name = None, None
+        try:
+            live = cache.get(("quote", sym), 60, lambda: alp.quote(sym))
+        except Exception:
+            pass
+        try:
+            name = cache.get(("name", sym), 86400, lambda: alp.asset_name(sym))
+        except Exception:
+            pass
+        # what the bot thinks of it
+        st, tb = s.strategy, s.turbo
+        role = ("turbo" if tb.enabled and sym == tb.trade else "safe" if sym == st.safe_asset
+                else "core" if sym in st.universe else "signal" if tb.enabled and sym == tb.signal else None)
+        bot = {"role": role}
+        try:
+            if sym in st.universe:
+                closes = completed(closes_for(s, max(min_history(st), turbo_min_history(tb)) + 10))
+                row = next((r for r in signal_table(closes, st) if r["symbol"] == sym), None)
+                if row:
+                    bot.update({"row": row, "of": len(st.universe), "top_n": st.top_n,
+                                "lookbacks": st.lookbacks, "sma_window": st.sma_window})
+            if role == "turbo" or role == "signal":
+                closes = completed(closes_for(s, max(min_history(st), turbo_min_history(tb)) + 10))
+                bot["turbo"] = turbo_status(closes, tb)
+            j = Journal(s.state_dir)
+            runs = [r for r in j.recent_runs(30) if r["kind"] in ("live", "dry")][:1]
+            bot["target"] = (runs[0]["targets"] or {}).get(sym, 0.0) if runs else None
+            held = next((p for p in cache.get("pos", 60, lambda: b().positions_detail()) if p["symbol"] == sym), None)
+            bot["held"] = held
+        except Exception as e:  # the price view should still load
+            bot["error"] = str(e)
+        step = max(1, len(px) // 900)   # keep the payload small
+        idx = list(range(0, len(px), step))
+        if idx[-1] != len(px) - 1:
+            idx.append(len(px) - 1)
+        ser = lambda x: [None if pd.isna(x.iloc[i]) else round(float(x.iloc[i]), 4) for i in idx]
+        return {"symbol": sym, "name": name, "live": live, "stats": stats, "bot": bot,
+                "series": {"t": [int(px.index[i].timestamp() * 1000) for i in idx], "close": ser(px),
+                           "sma50": ser(sma50), "sma200": ser(sma200)}}
+
     @app.get("/api/equity", dependencies=[Depends(auth)])
     def api_equity(period: str = "1M"):
         tf = {"1D": "5Min", "1W": "1H", "1M": "1D", "3M": "1D", "1A": "1D", "all": "1D"}.get(period)

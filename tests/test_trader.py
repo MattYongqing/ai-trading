@@ -893,3 +893,23 @@ def test_webull_config_defaults_to_sandbox_shadow():
     assert is_real_money(s2)
     with pytest.raises(ValueError):
         parse_raw({"broker": "webull", "webull": {"environment": "paper"}})
+
+
+def test_dashboard_stock_endpoint(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from trader.dashboard.app import create_app
+    closes = synthetic_closes(days=900, seed=5)
+    broker = FakeBroker(closes)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("broker: alpaca\n")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "pw")
+    monkeypatch.setenv("TRADER_STATE_DIR", str(tmp_path / "state"))
+    c = TestClient(create_app(str(cfg), broker=broker))
+    r = c.get("/api/stock/spy", auth=("matt", "pw"))
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["symbol"] == "SPY" and d["bot"]["role"] == "core" and d["bot"]["row"]["symbol"] == "SPY"
+    assert len(d["series"]["t"]) == len(d["series"]["close"]) > 100
+    assert d["stats"]["hi52"] >= d["stats"]["last_close"] >= d["stats"]["lo52"]
+    assert c.get("/api/stock/NOPE123", auth=("matt", "pw")).status_code == 404
+    assert c.get("/api/stock/bad$sym", auth=("matt", "pw")).status_code == 400

@@ -57,6 +57,21 @@ class AlpacaBroker:
         closes.index = pd.to_datetime(closes.index).tz_convert("America/New_York").normalize().tz_localize(None)
         return closes.sort_index().ffill()
 
+    def quote(self, symbol: str) -> dict:
+        """Latest trade + previous close (free IEX feed, so it works without a paid data plan)."""
+        from alpaca.data.enums import DataFeed
+        from alpaca.data.requests import StockSnapshotRequest
+        snap = self.data.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=[symbol], feed=DataFeed.IEX))[symbol]
+        prev = snap.previous_daily_bar.close if snap.previous_daily_bar else None
+        return {"price": float(snap.latest_trade.price), "time": snap.latest_trade.timestamp.isoformat(),
+                "prev_close": float(prev) if prev else None}
+
+    def asset_name(self, symbol: str) -> str | None:
+        try:
+            return str(self.trading.get_asset(symbol).name)
+        except Exception:
+            return None
+
     def cancel_open_orders(self) -> None:
         self.trading.cancel_orders()
 

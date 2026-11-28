@@ -158,7 +158,9 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
         from .. import webull
         from ..config import ROOT
         return {"current": s.broker, "robinhood_connected": rh_tokens.exists(), "webull_connected": webull.connected(),
-                "webull_bot": s.broker == "webull" or (ROOT / "config.webull.yaml").exists(),
+                # each dashboard container only mounts its own config, but all share state/
+                "webull_bot": s.broker == "webull" or (ROOT / "config.webull.yaml").exists()
+                              or (ROOT / "state" / "webull-bot" / "journal.db").exists(),
                 "paper_port": int(os.environ.get("DASHBOARD_PAPER_PORT", 8088)),
                 "robinhood_port": int(os.environ.get("DASHBOARD_ROBINHOOD_PORT", 8089)),
                 "webull_port": int(os.environ.get("DASHBOARD_WEBULL_PORT", 8090))}

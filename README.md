@@ -159,10 +159,19 @@ top-holdings donut, a combined holdings table (the same stock across accounts is
 position table for each account. It's strictly view-only.
 
 - **Robinhood:** appears once you've run `Connect Robinhood.cmd`.
-- **Webull:** double-click **`Connect Webull.cmd`**. It signs in through Webull's official Cloud MCP
-  (`https://api.webull.com/mcp`, OAuth with your Webull login and trading password). On Webull's page, tick
-  your account and the read-only capabilities. The integration refuses to call any order tool, even if you
-  grant trading. Tokens are saved in `state\webull\webull_oauth.json`.
+- **Webull:** uses your own Webull OpenAPI key. (Webull's Cloud MCP sign-in only accepts the AI apps it has
+  approved, so this bot can't use it.)
+  1. On webull.com: avatar → **Developer Console** → **Access Credentials** → **API Keys** →
+     **Apply for API Service**. Choose the **Trading API**, **Retail Individual Mode**, not the sandbox.
+     Approval takes 1–2 business days.
+  2. Once approved, register an application and **Generate Key**. The key and secret are shown only once:
+     paste them into `.env` as `WEBULL_APP_KEY` and `WEBULL_APP_SECRET`. Keep 2FA on and, if you can, add
+     your IP address.
+  3. Double-click **`Connect Webull.cmd`** and approve the request in the Webull app if 2FA is on.
+     The token is saved in `state\webull\` and lasts 15 days, refreshing each time it's used.
+
+  It runs Webull's official local MCP server (`webull-openapi-mcp`) with only its `account` tools loaded,
+  and also refuses to call any order tool. So it can't trade, even though Webull's key allows it.
 
 ## Updating
 

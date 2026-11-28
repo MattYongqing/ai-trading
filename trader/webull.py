@@ -1,49 +1,174 @@
-"""Webull, view-only: read balances and positions through Webull's official Cloud MCP server.
+"""Webull, view-only: read balances and positions with your Webull OpenAPI App Key.
 
-Sign in once with `python -m trader webull login` (or double-click "Connect Webull.cmd"). On
-Webull's authorization page, tick your account(s) and the read-only capabilities (account and
-market data). There's no need to grant trading: this module never places orders.
-Tokens are saved to state/webull/webull_oauth.json and refreshed automatically.
+Put WEBULL_APP_KEY and WEBULL_APP_SECRET in .env (Webull Developer Console > Access
+Credentials > API Keys, Trading API, Retail Individual Mode). Then run
+`python -m trader webull login` (or double-click "Connect Webull.cmd") and approve the
+request in the Webull app if 2FA is on. The token is saved in state/webull/ and lasts
+15 days, refreshing on use.
+
+Talks to Webull's official local MCP server (package `webull-openapi-mcp`) over stdio,
+launched with only the `account` toolset so no trading tools exist. NEVER_CALL is a
+second guard on top of that: this module never places, cancels or changes orders.
 """
 from __future__ import annotations
 
-import logging
-from datetime import datetime
+import os
+import re
+import subprocess
+import sys
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from typing import Any
+
+import anyio
 
 from .config import ROOT
 from .robinhood.broker import _num, find_list, pick
-from .robinhood.mcp_client import OAuthMCP
+from .robinhood.mcp_client import parse_result
 
-log = logging.getLogger(__name__)
-NY = ZoneInfo("America/New_York")
-WEBULL_URL = "https://api.webull.com/mcp"
 STATE_DIR = ROOT / "state" / "webull"
 NEVER_CALL = ("place", "cancel", "modify", "replace", "submit", "create_order", "preview")  # read-only guard
+SERVER_MODULE = "webull_openapi_mcp"
+LOGIN_CMD = "python -m trader webull login"
 
 
-class WebullMCP(OAuthMCP):
-    LOGIN_CMD = "python -m trader webull login"
+def _refuse_trading(tool: str) -> None:
+    if any(w in tool.lower() for w in NEVER_CALL):
+        raise PermissionError(f"Webull integration is view-only; refusing to call {tool}")
 
-    def __init__(self, state_dir: Path = STATE_DIR, interactive: bool = False):
-        super().__init__(state_dir, interactive=interactive, server_url=WEBULL_URL,
-                         token_file="webull_oauth.json", client_name="Paper Trader dashboard (view-only)")
 
-    def call(self, tool, args=None):
-        if any(w in tool.lower() for w in NEVER_CALL):
-            raise PermissionError(f"Webull integration is view-only; refusing to call {tool}")
-        return super().call(tool, args)
+def _keys() -> tuple[str, str]:
+    return os.environ.get("WEBULL_APP_KEY", "").strip(), os.environ.get("WEBULL_APP_SECRET", "").strip()
 
-    def call_many(self, pairs):
+
+def connected() -> bool:
+    """True once the App Key and Secret are in .env."""
+    key, secret = _keys()
+    return bool(key and secret)
+
+
+def server_env(state_dir: Path = STATE_DIR) -> dict[str, str]:
+    """Environment for the Webull server: live US account, account tools only."""
+    key, secret = _keys()
+    if not (key and secret):
+        raise RuntimeError("Webull isn't set up: add WEBULL_APP_KEY and WEBULL_APP_SECRET to .env")
+    Path(state_dir).mkdir(parents=True, exist_ok=True)
+    return {**os.environ, "WEBULL_APP_KEY": key, "WEBULL_APP_SECRET": secret,
+            "WEBULL_REGION_ID": "us", "WEBULL_ENVIRONMENT": "prod",
+            "WEBULL_TOOLSETS": "account", "WEBULL_TOKEN_DIR": str(state_dir)}
+
+
+class WebullMCP:
+    """Synchronous, read-only wrapper around the local Webull MCP server (one short session per call)."""
+
+    LOGIN_CMD = LOGIN_CMD
+
+    def __init__(self, state_dir: Path = STATE_DIR):
+        self.state_dir = Path(state_dir)
+        self._tools: dict[str, dict] | None = None
+
+    def _params(self):
+        from mcp import StdioServerParameters
+        return StdioServerParameters(command=sys.executable, args=["-m", SERVER_MODULE, "serve"],
+                                     env=server_env(self.state_dir), cwd=str(self.state_dir))
+
+    async def _session_call(self, fn):
+        from mcp import ClientSession
+        from mcp.client.stdio import stdio_client
+        async with stdio_client(self._params()) as (r, w):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                return await fn(session)
+
+    def _run(self, fn):
+        try:
+            return anyio.run(self._session_call, fn)
+        except BaseException as e:  # unwrap anyio exception groups for a readable message
+            inner = e
+            while hasattr(inner, "exceptions") and inner.exceptions:
+                inner = inner.exceptions[0]
+            if isinstance(inner, (KeyboardInterrupt, SystemExit)):
+                raise inner
+            raise RuntimeError(f"Webull error: {type(inner).__name__}: {inner}") from e
+
+    def tools(self) -> dict[str, dict]:
+        """{tool name: {"description": ..., "input_schema": {...}}} (cached)."""
+        if self._tools is None:
+            async def go(session):
+                res = await session.list_tools()
+                return {t.name: {"description": t.description or "", "input_schema": t.inputSchema or {}}
+                        for t in res.tools}
+            self._tools = self._run(go)
+        return self._tools
+
+    def call(self, tool: str, args: dict | None = None) -> Any:
+        result = self.call_many([(tool, args)])[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def call_many(self, pairs: list[tuple[str, dict | None]]) -> list[Any]:
+        """[(tool, args), ...] over ONE session -> [result or Exception, ...]."""
         for tool, _ in pairs:
-            if any(w in tool.lower() for w in NEVER_CALL):
-                raise PermissionError(f"Webull integration is view-only; refusing to call {tool}")
-        return super().call_many(pairs)
+            _refuse_trading(tool)
+
+        async def go(session):
+            out = []
+            for tool, args in pairs:
+                try:
+                    res = await session.call_tool(tool, {k: v for k, v in (args or {}).items() if v is not None})
+                    data = parse_result(res)
+                    out.append(RuntimeError(f"{tool} failed: {data}") if getattr(res, "isError", False) else data)
+                except Exception as e:  # one failed lookup shouldn't sink the rest
+                    out.append(e)
+            return out
+        return self._run(go)
 
 
-def connected(state_dir: Path = STATE_DIR) -> bool:
-    return (Path(state_dir) / "webull_oauth.json").exists()
+    def session(self, fn):
+        """Run `await fn(call)` inside ONE server session (one process start, one token check).
+        `call(tool, args)` is read-only guarded and raises on Webull error replies."""
+        async def go(session):
+            if self._tools is None:
+                res = await session.list_tools()
+                self._tools = {t.name: {"description": t.description or "", "input_schema": t.inputSchema or {}}
+                               for t in res.tools}
+
+            async def call(tool, args=None):
+                _refuse_trading(tool)
+                res = await session.call_tool(tool, {k: v for k, v in (args or {}).items() if v is not None})
+                data = parse_result(res)
+                if getattr(res, "isError", False) or looks_like_error(data):
+                    raise RuntimeError(f"{tool} failed: {short_error(data)}")
+                return data
+            return await fn(call)
+        return self._run(go)
+
+
+_ERR_RE = re.compile(r"(server error|error_code|too many requests|http status: ?[45]\d\d|unauthori[sz]ed|token .*(expired|invalid))", re.I)
+
+
+def looks_like_error(data: Any) -> bool:
+    """The Webull MCP often returns failures as plain text instead of isError=True."""
+    if isinstance(data, dict):
+        return bool(data.get("error_code") or data.get("error") or (data.get("_error")))
+    if isinstance(data, str):
+        return bool(_ERR_RE.search(data))
+    return False
+
+
+def short_error(data: Any) -> str:
+    txt = str(data)
+    if re.search(r"too many requests|429", txt, re.I):
+        return "Webull is rate-limiting requests (HTTP 429) - wait a few minutes and refresh"
+    if re.search(r"unauthori[sz]ed|token", txt, re.I):
+        return "Webull token missing or expired - run 'Connect Webull.cmd' again"
+    return txt[:200]
+
+
+def login(state_dir: Path = STATE_DIR) -> int:
+    """Create the Webull API token (approve in the Webull app if 2FA is on). Returns the exit code."""
+    return subprocess.call([sys.executable, "-m", SERVER_MODULE, "auth"],
+                           env=server_env(state_dir), cwd=str(state_dir))
 
 
 def _find_tool(tools: dict, must: tuple[str, ...], any_of: tuple[str, ...] = ()) -> str | None:
@@ -76,29 +201,39 @@ class WebullView:
         return {"list": t_list, "balance": t_bal, "positions": t_pos, "all": tools}
 
     def all_accounts(self) -> list[dict]:
-        t = self._tools()
-        if not t["list"] and not t["positions"]:
-            raise RuntimeError(f"Couldn't find Webull account tools. Available: {sorted(t['all'])[:40]}")
-        accts = find_list(self.mcp.call(t["list"]), "accounts", "account_list", "data", "list") if t["list"] else [{}]
-        if not accts:
-            accts = [{}]
-        pairs, ids = [], []
-        for a in accts:
-            aid = pick(a, "account_id", "accountId", "account_number", "id", "secAccountId")
-            ids.append(aid)
-            for key in ("balance", "positions"):
-                tool = t[key]
-                if not tool:
-                    continue
-                p = _acct_param(t["all"][tool]["input_schema"])
-                pairs.append((tool, {p: aid} if (p and aid) else {}))
-        res = iter(self.mcp.call_many(pairs)) if pairs else iter(())
+        async def fetch(call):
+            t = self._tools()
+            if not t["list"] and not t["positions"]:
+                raise RuntimeError(f"Couldn't find Webull account tools. Available: {sorted(t['all'])[:40]}")
+            accts = find_list(await call(t["list"]), "accounts", "account_list", "data", "list") if t["list"] else [{}]
+            if not accts:
+                raise RuntimeError("Webull returned no accounts for this App Key")
+            results, ids = [], []
+            for a in accts:
+                aid = pick(a, "account_id", "accountId", "account_number", "id", "secAccountId")
+                ids.append(aid)
+                for key in ("balance", "positions"):
+                    tool = t[key]
+                    if not tool:
+                        continue
+                    p = _acct_param(t["all"][tool]["input_schema"])
+                    try:
+                        results.append(await call(tool, {p: aid} if (p and aid) else {}))
+                    except Exception as e:  # one failed lookup shouldn't sink the rest
+                        results.append(e)
+            return t, accts, ids, results
+        t, accts, ids, results = self.mcp.session(fetch)
+        res = iter(results)
         out = []
         for a, aid in zip(accts, ids):
             bal = next(res) if t["balance"] else {}
             pos = next(res) if t["positions"] else []
             if isinstance(bal, Exception):
                 bal = {"_error": str(bal)}
+            elif isinstance(pos, Exception) and not isinstance(bal, dict):
+                bal = {}
+            if isinstance(pos, Exception) and isinstance(bal, dict) and not bal.get("_error"):
+                bal = {**bal, "_error": str(pos)}
             rows = [] if isinstance(pos, Exception) else find_list(pos, "positions", "holdings", "items", "data", "list")
             positions = []
             for r in rows:
@@ -137,7 +272,7 @@ def check(verbose: bool = False) -> None:
     import json
     m = WebullMCP()
     tools = m.tools()
-    print(f"Connected to Webull Cloud MCP: {len(tools)} tools")
+    print(f"Connected to Webull MCP (local, read-only): {len(tools)} tools")
     for name, t in sorted(tools.items()):
         props = t["input_schema"].get("properties", {})
         print(f"  {name}({', '.join(props)})")

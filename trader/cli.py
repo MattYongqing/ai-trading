@@ -239,9 +239,14 @@ def cmd_webull(s, args):
     """webull login | check: connect Webull (view-only) for the dashboard's All accounts tab."""
     from . import webull
     if args.action == "login":
-        m = webull.WebullMCP(interactive=True)
-        tools = m.tools()
-        print(f"Connected to Webull ({len(tools)} tools). Tokens saved in {m.storage.path}")
+        if not webull.connected():
+            sys.exit("Add WEBULL_APP_KEY and WEBULL_APP_SECRET to .env first (see .env.example).")
+        print("Requesting a Webull API token. If 2FA is on, approve the request in the Webull app.")
+        code = webull.login()
+        if code:
+            sys.exit(f"Webull token request failed (exit {code}). Check the message above.")
+        tools = webull.WebullMCP().tools()
+        print(f"Connected to Webull ({len(tools)} read-only tools). Token saved in {webull.STATE_DIR}")
         print("Next: python -m trader webull check")
         return
     webull.check(verbose=args.raw)

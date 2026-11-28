@@ -1,7 +1,7 @@
 @echo off
 REM Double-click to connect Webull (VIEW-ONLY) so your Webull holdings show on the dashboard.
-REM On Webull's authorization page, tick your account and the read-only capabilities.
-REM You don't need to grant trading: the bot never places Webull orders.
+REM First put WEBULL_APP_KEY and WEBULL_APP_SECRET in .env (see README, "All accounts tab").
+REM The bot loads only Webull's account tools and never places Webull orders.
 cd /d "%~dp0"
 if not exist .venv\Scripts\python.exe (
   echo Creating Python environment...
@@ -10,7 +10,7 @@ if not exist .venv\Scripts\python.exe (
 echo Installing/updating packages...
 .venv\Scripts\python.exe -m pip install -q -r requirements.txt
 echo.
-echo Signing in to Webull in your browser...
+echo Connecting to Webull. If 2FA is on, approve the request in the Webull app on your phone...
 .venv\Scripts\python.exe -m trader webull login
 if errorlevel 1 goto :fail
 echo.
@@ -21,6 +21,6 @@ pause
 exit /b 0
 :fail
 echo.
-echo Webull sign-in did not complete. Check the message above and try again.
+echo Webull connection did not complete. Check the message above and try again.
 pause
 exit /b 1

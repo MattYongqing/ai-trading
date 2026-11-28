@@ -8,3 +8,4 @@ __pycache__/
 docker-compose.override.yml
 research/*.pkl
 config.robinhood.yaml
+.claude/

@@ -639,16 +639,23 @@ class FakeWebull:
         self.calls.append(tool)
         return {"accounts": [{"account_id": "WB998877", "account_type": "individual_cash"}]}
 
-    def call_many(self, pairs):
-        out = []
-        for tool, args in pairs:
+    def session(self, fn):
+        import anyio
+        from trader.webull import NEVER_CALL
+
+        async def call(tool, args=None):
+            assert not any(w in tool for w in NEVER_CALL)
+            if tool == "get_account_list":
+                self.calls.append(tool)
+                return self.list_reply
             self.calls.append((tool, args))
             if tool == "get_account_balance":
-                out.append({"total_asset": "612.40", "cash_balance": "102.40"})
-            else:
-                out.append({"holdings": [{"symbol": "SOFI", "quantity": "30", "last_price": "12", "cost_price": "10"},
-                                         {"symbol": "QQQ", "quantity": "0.5", "market_value": "300", "cost_price": "500"}]})
-        return out
+                return {"total_asset": "612.40", "cash_balance": "102.40"}
+            return {"holdings": [{"symbol": "SOFI", "quantity": "30", "last_price": "12", "cost_price": "10"},
+                                 {"symbol": "QQQ", "quantity": "0.5", "market_value": "300", "cost_price": "500"}]}
+        return anyio.run(fn, call)
+
+    list_reply = {"accounts": [{"account_id": "WB998877", "account_type": "individual_cash"}]}
 
 
 def test_webull_parses_accounts_and_never_calls_trading_tools():
@@ -664,6 +671,17 @@ def test_webull_parses_accounts_and_never_calls_trading_tools():
     assert not any("place" in str(c) for c in fake.calls)
 
 
+def test_webull_error_text_is_an_error_not_a_zero_account():
+    from trader.webull import WebullView, looks_like_error, short_error
+    txt = "Server error: HTTP Status: 429, Code: TOO_MANY_REQUESTS, Msg: Too many requests"
+    assert looks_like_error(txt) and not looks_like_error({"accounts": []})
+    assert "rate-limiting" in short_error(txt)
+    fake = FakeWebull()
+    fake.list_reply = []          # nothing parsed -> must raise, never show a fake $0 account
+    with pytest.raises(RuntimeError):
+        WebullView(fake).all_accounts()
+
+
 def test_webull_client_refuses_trading_tools(tmp_path):
     from trader.webull import WebullMCP
     m = WebullMCP(state_dir=tmp_path)
@@ -671,6 +689,22 @@ def test_webull_client_refuses_trading_tools(tmp_path):
         m.call("place_stock_order", {"symbol": "SPY"})
     with pytest.raises(PermissionError):
         m.call_many([("cancel_order", {})])
+
+
+def test_webull_server_env_is_live_us_and_account_tools_only(monkeypatch, tmp_path):
+    from trader import webull
+    monkeypatch.delenv("WEBULL_APP_KEY", raising=False)
+    monkeypatch.delenv("WEBULL_APP_SECRET", raising=False)
+    assert not webull.connected()
+    with pytest.raises(RuntimeError):
+        webull.server_env(tmp_path)
+    monkeypatch.setenv("WEBULL_APP_KEY", " k ")
+    monkeypatch.setenv("WEBULL_APP_SECRET", "s")
+    monkeypatch.setenv("WEBULL_TOOLSETS", "account,trading")  # must be overridden
+    assert webull.connected()
+    env = webull.server_env(tmp_path)
+    assert env["WEBULL_APP_KEY"] == "k" and env["WEBULL_ENVIRONMENT"] == "prod" and env["WEBULL_REGION_ID"] == "us"
+    assert env["WEBULL_TOOLSETS"] == "account" and env["WEBULL_TOKEN_DIR"] == str(tmp_path)
 
 
 def test_all_holdings_merges_brokers(monkeypatch):

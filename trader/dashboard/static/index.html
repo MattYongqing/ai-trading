@@ -139,6 +139,31 @@ th:first-child,td:first-child,th.l,td.l{text-align:left}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;padding:22px;max-width:440px}
 dialog::backdrop{background:rgba(0,0,0,.45)}
 @media(max-width:700px){header{position:static}.bar{padding:12px 14px}main{padding:14px 12px 40px}.kpi .big{font-size:26px}table{min-width:520px}.stats{min-width:0}}
+
+/* account tiles + detail panel */
+.acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+.acct-tile{cursor:pointer;transition:transform .12s,border-color .12s,box-shadow .12s;position:relative;overflow:hidden}
+.acct-tile:hover,.acct-tile:focus-visible{transform:translateY(-2px);border-color:var(--accent);box-shadow:0 6px 18px rgba(16,24,40,.10);outline:none}
+.acct-tile .stripe{position:absolute;left:0;top:0;bottom:0;width:5px}
+.acct-tile .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.acct-tile .val{font-size:26px;font-weight:800;margin:8px 0 2px}
+.acct-tile .meta{display:flex;justify-content:space-between;font-size:13px;color:var(--muted);margin-top:8px}
+.acct-tile .go{font-size:13px;font-weight:800;color:var(--accent);margin-top:10px}
+.minibar{display:flex;height:8px;border-radius:5px;overflow:hidden;background:var(--panel2);margin-top:10px}
+.minibar i{display:block;height:100%}
+.clickrow{cursor:pointer}.clickrow:hover{background:var(--panel2)}
+.chip.link{cursor:pointer}.chip.link:hover{background:var(--accent-bg);color:var(--accent)}
+.modal-back{position:fixed;inset:0;background:rgba(10,15,25,.45);z-index:50;display:none;align-items:flex-start;justify-content:center;padding:4vh 16px;overflow-y:auto}
+.modal-back.show{display:flex}
+.modal{background:var(--bg);border-radius:18px;width:min(1100px,100%);box-shadow:0 20px 60px rgba(0,0,0,.3);overflow:hidden}
+.modal-head{background:var(--panel);border-bottom:1px solid var(--line);padding:16px 20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;position:sticky;top:0;z-index:2}
+.modal-body{padding:18px 20px 24px}
+.bars .row{display:grid;grid-template-columns:64px 1fr 84px;align-items:center;gap:10px;font-size:13.5px;padding:3px 0}
+.bars .track{position:relative;height:16px;background:var(--panel2);border-radius:4px}
+.bars .track i{position:absolute;top:0;bottom:0;border-radius:4px}
+.bars .mid{position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--dim)}
+@media(max-width:640px){.modal-back{padding:0}.modal{border-radius:0;min-height:100vh}.modal-body{padding:14px}
+  .modal .g4{grid-template-columns:1fr 1fr;gap:10px}.modal .kpi{padding:12px 14px}.modal .kpi .big{font-size:22px}.modal .kpi .label{font-size:11.5px}.modal .kpi .small{font-size:12px}}
 </style>
 </head>
 <body>
@@ -279,8 +304,12 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
       <p class="sub">The same stock held in several accounts is added up. Bar = share of everything you own.</p>
       <div style="overflow-x:auto"><table id="aaCombined"><thead><tr><th class="l">Stock</th><th>Value</th><th class="l">Share</th><th>Profit/loss</th><th>Today</th><th class="l">In accounts</th></tr></thead><tbody></tbody></table></div>
     </div>
-    <div id="aaAccounts" style="margin-top:18px"></div>
+    <h3 style="margin:22px 0 10px;font-size:17px">🏦 Your accounts <span class="muted" style="font-weight:500;font-size:13.5px">tap one for details</span></h3>
+    <div id="aaAccounts" class="acct-grid"></div>
   </section>
+  <div class="modal-back" id="acctModal" role="dialog" aria-modal="true" aria-label="Account details">
+    <div class="modal" id="acctModalBox"></div>
+  </div>
 
   <!-- ACTIVITY -->
   <section id="tab-activity" class="hidden">
@@ -519,7 +548,113 @@ document.querySelectorAll("#periodSeg button").forEach(b => b.onclick = () => {
   period = b.dataset.p; document.querySelectorAll("#periodSeg button").forEach(x=>x.classList.toggle("on",x===b)); loadEquity(); });
 
 /* ---------------- header + KPIs ---------------- */
-/* ---------------- all Robinhood accounts ---------------- */
+
+/* ---------------- one account: detail panel ---------------- */
+let ACCT_OPEN = null, acctSort = "value";
+const acctTag = a => `${a.broker==="webull"?"WB":"RH"} …${a.last4}`;
+function openAcct(i){
+  if(!AA || i<0 || i>=AA.accounts.length) return;
+  const was = ACCT_OPEN; ACCT_OPEN = i; renderAcct();
+  $("#acctModal").classList.add("show"); document.body.style.overflow = "hidden";
+  if(was == null) history.pushState({acct:i}, "", "#account"); else history.replaceState({acct:i}, "", "#account");
+}
+function closeAcct(fromPop=false){
+  if(ACCT_OPEN == null) return;
+  ACCT_OPEN = null; $("#acctModal").classList.remove("show"); document.body.style.overflow = "";
+  if(!fromPop && location.hash === "#account") history.back();
+}
+window.addEventListener("popstate", () => closeAcct(true));
+document.addEventListener("keydown", e => {
+  if(ACCT_OPEN == null) return;
+  if(e.key === "Escape") closeAcct();
+  if(e.key === "ArrowRight") openAcct((ACCT_OPEN+1) % AA.accounts.length);
+  if(e.key === "ArrowLeft") openAcct((ACCT_OPEN-1+AA.accounts.length) % AA.accounts.length);
+});
+$("#acctModal").onclick = e => { if(e.target.id === "acctModal") closeAcct(); };
+
+function renderAcct(){
+  const accts = AA.accounts, a = accts[ACCT_OPEN]; if(!a){ closeAcct(); return; }
+  const pos = accts.filter(x=>x.total>0), color = a.total>0 ? ACCT_COLORS[pos.indexOf(a)%ACCT_COLORS.length] : "var(--line)";
+  const allTotal = accts.reduce((x,y)=>x+Math.max(y.total,0),0) || 1;
+  const cost = a.positions.reduce((x,p)=>x+(p.cost||0),0);
+  const dayBase = a.total - a.day_pl, dayPct = dayBase ? a.day_pl/dayBase : 0;
+  const inv = a.positions.reduce((x,p)=>x+(p.value||0),0);
+  const kpi = (icon, label, big, small, cl="") => `<div class="card kpi"><div class="label">${icon} ${label}</div><div class="big num ${cl}">${big}</div><div class="small">${small}</div></div>`;
+  const margin = a.cash < 0;
+
+  // allocation donut: top holdings + other + cash
+  const sorted = [...a.positions].sort((x,y)=>(y.value||0)-(x.value||0));
+  const top = sorted.slice(0,8), rest = sorted.slice(8).reduce((x,p)=>x+(p.value||0),0);
+  const items = top.map((p,j)=>({k:p.symbol, v:p.value||0, c:PALETTE[j%PALETTE.length]}));
+  if(rest>0) items.push({k:"Other", v:rest, c:css("--dim")});
+  if(a.cash>0) items.push({k:"Cash", v:a.cash, c:css("--cashc")});
+  if(a.crypto>0) items.push({k:"Crypto", v:a.crypto, c:css("--warn")});
+
+  // winners & losers
+  const pl = a.positions.filter(p=>p.pl!=null).sort((x,y)=>y.pl-x.pl);
+  const maxAbs = Math.max(1, ...pl.map(p=>Math.abs(p.pl)));
+  const shown = pl.length > 12 ? [...pl.slice(0,6), ...pl.slice(-6)] : pl;
+  const bars = shown.map(p=>{ const w = Math.abs(p.pl)/maxAbs*50;
+    return `<div class="row"><b>${esc(p.symbol)}</b><div class="track"><span class="mid"></span>
+      <i style="${p.pl>=0?`left:50%;width:${w}%;background:var(--up)`:`right:50%;width:${w}%;background:var(--down)`}"></i></div>
+      <span class="num ${cls(p.pl)}" style="text-align:right">${p.pl>=0?"+":"−"}${fmt$(Math.abs(p.pl),0)}</span></div>`; }).join("");
+
+  // holdings table
+  const key = {value:p=>p.value??-1e18, pl:p=>p.pl??-1e18, plpc:p=>p.plpc??-1e18, day:p=>p.day_pl??-1e18, symbol:null}[acctSort];
+  const rows = [...a.positions].sort(key ? (x,y)=>key(y)-key(x) : (x,y)=>x.symbol.localeCompare(y.symbol));
+  const elsewhere = sym => (AA.combined.find(c=>c.symbol===sym)?.accounts || []).filter(t => t !== acctTag(a));
+  const table = rows.map(p=>{ const w = a.total>0 ? (p.value||0)/a.total : 0, other = elsewhere(p.symbol);
+    return `<tr><td class="l"><b>${esc(p.symbol)}</b> ${p.bot?'<span class="pill turbo" style="padding:0 7px;font-size:11px">🤖 bot</span>':""}
+        ${other.length?`<div class="muted" style="font-size:12px">also in ${other.map(esc).join(", ")}</div>`:""}</td>
+      <td class="num">${p.qty<1?p.qty.toFixed(4):p.qty.toLocaleString(undefined,{maximumFractionDigits:3})}</td>
+      <td class="num">${fmt$(p.price)}</td>
+      <td class="num"><b>${fmt$(p.value,0)}</b></td>
+      <td class="l" style="min-width:110px"><div class="wbar" style="margin:4px 0"><i style="width:${Math.min(1,w)*100}%;background:${color}"></i></div><span class="muted" style="font-size:12px">${fmtP(w,1,false)}</span></td>
+      <td class="num muted">${fmt$(p.avg_cost)}</td>
+      <td class="num ${cls(p.pl)}">${p.pl==null?"—":fmt$(p.pl,0)}<div style="font-size:12px">${p.plpc==null?"":fmtP(p.plpc,1)}</div></td>
+      <td class="num ${cls(p.day_pct)}">${p.day_pct==null?"—":fmtP(p.day_pct,2)}<div style="font-size:12px">${p.day_pl==null?"":fmt$(p.day_pl,0)}</div></td></tr>`; }).join("");
+
+  const n = accts.length;
+  $("#acctModalBox").innerHTML = `
+    <div class="modal-head">
+      <span style="width:14px;height:14px;border-radius:4px;background:${color}"></span>
+      ${brokerChip(a)} <b style="font-size:19px">${esc(a.label)}</b>
+      <span class="muted">…${a.last4}${a.kind?` · ${esc(a.kind)}`:""} · ${esc(a.management)}</span>
+      ${a.bot?'<span class="pill turbo">🤖 Bot account</span>':'<span class="pill">👀 read-only</span>'}
+      <span class="spacer"></span>
+      ${n>1?`<button class="iconbtn" id="acctPrev" title="Previous account (←)">‹</button><span class="muted num" style="font-size:13px">${ACCT_OPEN+1} / ${n}</span><button class="iconbtn" id="acctNext" title="Next account (→)">›</button>`:""}
+      <button class="iconbtn" id="acctClose" title="Close (Esc)">✕</button>
+    </div>
+    <div class="modal-body">
+      ${a.error?`<div class="banner bad" style="display:block;margin-bottom:14px">⚠️ ${esc(a.error)}</div>`:""}
+      <div class="grid g4">
+        ${kpi("💰","Account value", fmt$(a.total,0), `${fmtP(Math.max(a.total,0)/allTotal,1,false)} of everything you own`)}
+        ${kpi("📅","Today", `${a.day_pl>0?"▲ ":a.day_pl<0?"▼ ":""}${fmt$(Math.abs(a.day_pl),0)}`, `${fmtP(dayPct,2)} since the last close`, cls(a.day_pl))}
+        ${kpi("📈","Open profit/loss", fmt$(a.pl,0), cost?`${fmtP(a.pl/cost,1)} on ${fmt$(cost,0)} paid`:"stocks vs what you paid", cls(a.pl))}
+        ${kpi(margin?"⚠️":"💵", margin?"Cash (margin used)":"Cash", fmt$(a.cash,0),
+              margin?`${fmt$(-a.cash,0)} borrowed on margin`:`stocks ${fmt$(a.equities||inv,0)}${a.crypto?` · crypto ${fmt$(a.crypto,0)}`:""}${a.options?` · options ${fmt$(a.options,0)}`:""}`, margin?"down":"")}
+      </div>
+      <div class="grid g11" style="margin-top:18px">
+        <div class="card"><h3>🥧 What's in this account</h3><p class="sub">Share of the account's value, cash included.</p>
+          ${items.length ? donut(items).replace(">HOLDINGS<", ">POSITIONS<").replace(`>${items.length}<`, `>${a.positions.length}<`) : '<div class="empty">Empty account.</div>'}</div>
+        <div class="card"><h3>🏆 Winners and losers</h3><p class="sub">Profit or loss on each position since you bought it${pl.length>12?" (top 6 and bottom 6)":""}.</p>
+          ${bars ? `<div class="bars">${bars}</div>` : '<div class="empty">No cost information for these positions.</div>'}</div>
+      </div>
+      <div class="card" style="margin-top:18px">
+        <h3>📋 Holdings <span class="r seg" id="acctSort">
+          <button data-k="value">Value</button><button data-k="pl">Profit $</button><button data-k="plpc">Profit %</button><button data-k="day">Today</button><button data-k="symbol">A–Z</button></span></h3>
+        ${a.positions.length ? `<div style="overflow-x:auto"><table><thead><tr><th class="l">Stock</th><th>Shares</th><th>Price</th><th>Value</th><th class="l">Share of account</th><th>Avg cost</th><th>Profit/loss</th><th>Today</th></tr></thead><tbody>${table}</tbody></table></div>`
+          : '<div class="empty">No stock positions.</div>'}
+        <p class="sub" style="margin:12px 0 0">👀 View only. ${a.bot?"The bot trades only the strategy ETFs marked 🤖 in this account; everything else is yours and is never touched.":"No bot trades in this account."}</p>
+      </div>
+    </div>`;
+  $("#acctClose").onclick = () => closeAcct();
+  if(n>1){ $("#acctPrev").onclick = () => openAcct((ACCT_OPEN-1+n)%n); $("#acctNext").onclick = () => openAcct((ACCT_OPEN+1)%n); }
+  document.querySelectorAll("#acctSort button").forEach(b => { b.classList.toggle("on", b.dataset.k===acctSort);
+    b.onclick = () => { acctSort = b.dataset.k; renderAcct(); }; });
+}
+
+/* ---------------- all accounts ---------------- */
 let AA = null, aaSort = "value";
 async function loadAllAccounts(refresh=false){
   try{
@@ -565,31 +700,35 @@ function renderAllAccounts(){
     <td class="l" style="min-width:140px"><div class="wbar" style="margin:4px 0"><i style="width:${Math.min(1,c.value/all)*100}%;background:var(--accent)"></i></div><span class="muted" style="font-size:12px">${fmtP(c.value/all,1,false)}</span></td>
     <td class="num ${cls(c.pl)}">${c.pl==null?"—":fmt$(c.pl,0)} <span style="font-size:12px">${c.plpc==null?"":fmtP(c.plpc,1)}</span></td>
     <td class="num ${cls(c.day_pct)}">${c.day_pct==null?"—":fmtP(c.day_pct,2)}</td>
-    <td class="l">${c.accounts.map(x=>`<span class="chip flat">${esc(x)}</span>`).join(" ")}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">No stock positions.</td></tr>';
-  $("#aaAccounts").innerHTML = accts.map((a,i)=>`<details class="card" style="margin-bottom:14px" ${i<2||a.bot?"open":""}>
-    <summary style="cursor:pointer;list-style:none;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-      <span style="width:14px;height:14px;border-radius:4px;background:${a.total>0?ACCT_COLORS[pos.indexOf(a)%ACCT_COLORS.length]:"var(--line)"}"></span>
-      ${brokerChip(a)} <b style="font-size:17px">${esc(a.label)}</b><span class="muted">…${a.last4} · ${esc(a.kind||"")} · ${esc(a.management)}</span>
-      ${a.bot?'<span class="pill turbo">🤖 Bot account</span>':'<span class="pill">👀 read-only</span>'}
-      <span class="spacer"></span>
-      <span class="num" style="font-size:20px;font-weight:800">${fmt$(a.total,0)}</span>
-      <span class="chip ${a.day_pl>=0?"up":"down"} ${cls(a.day_pl)}">${fmt$(a.day_pl,0)} today</span></summary>
-    <div class="money-legend" style="margin:14px 0 6px;grid-template-columns:repeat(4,1fr)">
-      <div class="row">Stocks <b class="num" style="margin-left:auto">${fmt$(a.equities,0)}</b></div>
-      <div class="row">Cash <b class="num ${a.cash<0?"down":""}" style="margin-left:auto">${fmt$(a.cash,0)}</b></div>
-      <div class="row">Crypto <b class="num" style="margin-left:auto">${fmt$(a.crypto,0)}</b></div>
-      <div class="row">Profit/loss <b class="num ${cls(a.pl)}" style="margin-left:auto">${fmt$(a.pl,0)}</b></div>
-    </div>
-    ${a.cash<0?`<div class="warn" style="font-size:13px;margin-bottom:6px">⚠️ Negative cash means ${fmt$(-a.cash,0)} is borrowed on margin in this account.</div>`:""}
-    ${a.error?`<div class="down" style="font-size:13px">${esc(a.error)}</div>`:""}
-    ${a.positions.length?`<div style="overflow-x:auto"><table><thead><tr><th class="l">Stock</th><th>Shares</th><th>Price</th><th>Value</th><th>Avg cost</th><th>Profit/loss</th><th>Today</th></tr></thead><tbody>${
-      a.positions.map(p=>`<tr><td class="l"><b>${esc(p.symbol)}</b> ${p.bot?'<span class="pill turbo" style="padding:0 7px;font-size:11px">bot</span>':""}</td>
-        <td class="num">${p.qty<1?p.qty.toFixed(4):p.qty.toLocaleString(undefined,{maximumFractionDigits:3})}</td><td class="num">${fmt$(p.price)}</td>
-        <td class="num"><b>${fmt$(p.value,0)}</b></td><td class="num muted">${fmt$(p.avg_cost)}</td>
-        <td class="num ${cls(p.pl)}">${p.pl==null?"—":fmt$(p.pl,0)} <span style="font-size:12px">${p.plpc==null?"":fmtP(p.plpc,1)}</span></td>
-        <td class="num ${cls(p.day_pct)}">${p.day_pct==null?"—":fmtP(p.day_pct,2)}</td></tr>`).join("")}</tbody></table></div>`
-      : '<div class="muted">No stock positions.</div>'}
-  </details>`).join("");
+    <td class="l">${c.accounts.map(x=>`<span class="chip flat" data-tag="${esc(x)}">${esc(x)}</span>`).join(" ")}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">No stock positions.</td></tr>';
+  $("#aaAccounts").innerHTML = accts.map((a,i)=>{
+    const color = a.total>0 ? ACCT_COLORS[pos.indexOf(a)%ACCT_COLORS.length] : "var(--line)";
+    const top = [...a.positions].sort((x,y)=>(y.value||0)-(x.value||0)).slice(0,6), inv = a.equities || top.reduce((x,p)=>x+(p.value||0),0) || 1;
+    const dayPct = a.total - a.day_pl ? a.day_pl/(a.total - a.day_pl) : 0;
+    return `<div class="card acct-tile" tabindex="0" data-acct="${i}" role="button" aria-label="Open ${esc(a.label)} ending ${a.last4}">
+      <span class="stripe" style="background:${color}"></span>
+      <div class="top">${brokerChip(a)} <b>${esc(a.label)}</b> <span class="muted">…${a.last4}</span>
+        ${a.bot?'<span class="pill turbo" style="padding:1px 8px;font-size:12px">🤖 bot</span>':""}</div>
+      <div class="val num">${fmt$(a.total,0)}</div>
+      <span class="chip ${a.day_pl>0?"up":a.day_pl<0?"down":"flat"} ${cls(a.day_pl)}">${a.day_pl>0?"▲":a.day_pl<0?"▼":""} ${fmt$(Math.abs(a.day_pl),0)} (${fmtP(dayPct,2)}) today</span>
+      <div class="minibar">${top.map((p,j)=>`<i title="${esc(p.symbol)}" style="width:${(p.value||0)/inv*100}%;background:${PALETTE[j%PALETTE.length]}"></i>`).join("")}</div>
+      <div class="meta"><span>${a.positions.length} position${a.positions.length===1?"":"s"}</span><span>cash <b class="${a.cash<0?"down":""}">${fmt$(a.cash,0)}</b></span>
+        <span>P/L <b class="${cls(a.pl)}">${fmt$(a.pl,0)}</b></span></div>
+      ${a.error?`<div class="down" style="font-size:12.5px;margin-top:6px">⚠️ ${esc(a.error)}</div>`:""}
+      <div class="go">View details →</div></div>`;
+  }).join("") || '<div class="empty">No accounts.</div>';
+  document.querySelectorAll("#aaAccounts .acct-tile").forEach(el => {
+    el.onclick = () => openAcct(+el.dataset.acct);
+    el.onkeydown = e => { if(e.key==="Enter"||e.key===" "){ e.preventDefault(); openAcct(+el.dataset.acct); } };
+  });
+  // the legend rows, the stacked bar and the "In accounts" chips open the same panel
+  document.querySelectorAll("#aaAcctLegend .check").forEach((el,i)=>{ el.classList.add("clickrow"); el.onclick = () => openAcct(i); });
+  document.querySelectorAll("#aaStack > div").forEach((el,i)=>{ el.style.cursor="pointer"; el.onclick = () => openAcct(accts.indexOf(pos[i])); });
+  document.querySelectorAll("#aaCombined .chip[data-tag]").forEach(el => {
+    const i = accts.findIndex(a => acctTag(a) === el.dataset.tag);
+    if(i>=0){ el.classList.add("link"); el.onclick = () => openAcct(i); }
+  });
+  if(ACCT_OPEN != null) renderAcct();   // keep an open panel in sync after a refresh
 }
 
 function renderSwitcher(){

@@ -208,6 +208,16 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
                for d, e in Journal(settings().state_dir).equity_series() if d >= cutoff]
         return {"period": period, "points": pts}
 
+    @app.get("/api/all_accounts", dependencies=[Depends(auth)])
+    def api_all_accounts(refresh: int = 0):
+        """Robinhood only: every account's holdings (read-only)."""
+        s = settings()
+        if s.broker != "robinhood" or not hasattr(b(), "all_accounts"):
+            raise HTTPException(404, "Only available on the Robinhood dashboard")
+        if refresh:
+            cache._d.pop("all_accounts", None)
+        return cache.get("all_accounts", 300, lambda: b().all_accounts())
+
     @app.get("/api/activity", dependencies=[Depends(auth)])
     def api_activity():
         s = settings()

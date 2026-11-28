@@ -85,6 +85,40 @@ class DemoBroker(FakeBroker):
     def flatten(self):
         self._pos.clear()
 
+    def all_accounts(self):
+        """Made-up accounts for previewing the All accounts tab."""
+        import random
+        rnd = random.Random(3)
+        def acct(last4, label, kind, mgmt, bot, cash, syms):
+            pos = []
+            for sym in syms:
+                qty, avg = rnd.uniform(1, 40), rnd.uniform(20, 400)
+                px = avg * rnd.uniform(.7, 1.5); prev = px / (1 + rnd.uniform(-.03, .03))
+                pos.append({"symbol": sym, "qty": qty, "price": px, "value": qty * px, "avg_cost": avg, "cost": qty * avg,
+                            "pl": qty * (px - avg), "plpc": px / avg - 1, "day_pct": px / prev - 1, "day_pl": qty * (px - prev),
+                            "bot": bot and sym in ("SPY", "BIL", "QQQ")})
+            pos.sort(key=lambda p: -p["value"]); eq = sum(p["value"] for p in pos)
+            return {"last4": last4, "label": label, "kind": kind, "type": "cash", "management": mgmt, "bot": bot,
+                    "total": eq + cash, "cash": cash, "equities": eq, "crypto": 0.0, "options": 0.0, "positions": pos,
+                    "day_pl": sum(p["day_pl"] for p in pos), "pl": sum(p["pl"] for p in pos), "error": None}
+        A = [acct("1111", "Individual", "Individual", "Self-directed", False, -8000, ["AAPL", "MSFT", "NVDA", "AMZN", "TSLA", "GOOGL"]),
+             acct("2222", "Roth IRA", "Roth IRA", "Self-directed", False, 300, ["VTI", "VXUS", "AAPL", "SCHD"]),
+             acct("3333", "Roth IRA", "Roth IRA", "Robinhood-managed", False, 90, ["VOO", "QQQ", "BND", "VEA", "VWO"]),
+             acct("4444", "MCP", "Individual", "Self-directed", True, 768, ["QQQ", "NKE"])]
+        comb = {}
+        for a in A:
+            for p in a["positions"]:
+                c = comb.setdefault(p["symbol"], {"symbol": p["symbol"], "qty": 0, "value": 0, "cost": 0, "day_pl": 0, "day_pct": p["day_pct"], "accounts": []})
+                c["qty"] += p["qty"]; c["value"] += p["value"]; c["cost"] += p["cost"]; c["day_pl"] += p["day_pl"]; c["accounts"].append(a["last4"])
+        comb = sorted(comb.values(), key=lambda c: -c["value"])
+        for c in comb:
+            c["pl"] = c["value"] - c["cost"]; c["plpc"] = c["value"] / c["cost"] - 1
+        t = lambda k: sum(a[k] for a in A)
+        return {"accounts": sorted(A, key=lambda a: -a["total"]), "combined": comb,
+                "totals": {"total": t("total"), "cash": t("cash"), "equities": t("equities"), "crypto": 0, "options": 0,
+                           "day_pl": t("day_pl"), "pl": t("pl"), "positions": sum(len(a["positions"]) for a in A)},
+                "asof": datetime.now(timezone.utc).isoformat()}
+
 
 def main():
     tmp = Path(tempfile.mkdtemp())

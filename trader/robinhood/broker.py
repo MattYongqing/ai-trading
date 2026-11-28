@@ -310,3 +310,84 @@ class RobinhoodBroker:
 
     def portfolio_history(self, period: str = "1M", timeframe: str = "1D") -> list:
         return []  # not offered by the Robinhood MCP; the dashboard falls back to the bot's own equity journal
+
+    # ------------------------------------------------------------------ read-only view of ALL accounts
+    def all_accounts(self) -> dict:
+        """Every Robinhood account (read-only) with holdings, for the dashboard. Places nothing."""
+        accts = [a for a in find_list(self.mcp.call("get_accounts"), "accounts")
+                 if not a.get("deactivated") and not a.get("permanently_deactivated")]
+        pairs = []
+        for a in accts:
+            pairs += [("get_portfolio", {"account_number": a["account_number"]}),
+                      ("get_equity_positions", {"account_number": a["account_number"]})]
+        res = self.mcp.call_many(pairs)
+        raw_pos, symbols = {}, set()
+        for i, a in enumerate(accts):
+            pos = res[2 * i + 1]
+            rows = [] if isinstance(pos, Exception) else find_list(pos, "positions")
+            rows = [r for r in rows if _num(r.get("quantity")) and str(r.get("type", "long")).lower() == "long"]
+            raw_pos[a["account_number"]] = rows
+            symbols |= {str(r["symbol"]).upper() for r in rows if r.get("symbol")}
+        syms = sorted(symbols)
+        quotes = {}
+        qres = self.mcp.call_many([("get_equity_quotes", {"symbols": syms[i:i + 20]}) for i in range(0, len(syms), 20)]) if syms else []
+        for q in qres:
+            if isinstance(q, Exception):
+                continue
+            for r in find_list(q, "results", "quotes"):
+                qq = r.get("quote", r)
+                sym = str(qq.get("symbol", "")).upper()
+                last = _num(qq.get("last_trade_price"))
+                prev = _num(qq.get("adjusted_previous_close") or qq.get("previous_close"))
+                if sym and last:
+                    quotes[sym] = (last, prev)
+        bot_syms = self.strategy_symbols()
+        kinds = {"individual": "Individual", "ira_roth": "Roth IRA", "ira_traditional": "Traditional IRA", "joint": "Joint"}
+        out_accts, combined = [], {}
+        for i, a in enumerate(accts):
+            no = a["account_number"]
+            pf = res[2 * i] if not isinstance(res[2 * i], Exception) else {}
+            is_bot = a.get("agentic_allowed") is True
+            positions = []
+            for r in raw_pos[no]:
+                sym, qty = str(r["symbol"]).upper(), _num(r["quantity"])
+                last, prev = quotes.get(sym, (None, None))
+                avg = _num(r.get("average_buy_price"))
+                val = qty * last if last else None
+                cost = qty * avg if avg else None
+                p = {"symbol": sym, "qty": qty, "price": last, "value": val, "avg_cost": avg, "cost": cost,
+                     "pl": (val - cost) if (val is not None and cost) else None,
+                     "plpc": (val / cost - 1) if (val is not None and cost) else None,
+                     "day_pct": (last / prev - 1) if (last and prev) else None,
+                     "day_pl": qty * (last - prev) if (last and prev) else None,
+                     "bot": is_bot and sym in bot_syms}
+                positions.append(p)
+                c = combined.setdefault(sym, {"symbol": sym, "qty": 0.0, "value": 0.0, "cost": 0.0, "day_pl": 0.0,
+                                              "day_pct": p["day_pct"], "accounts": []})
+                c["qty"] += qty
+                c["value"] += val or 0.0
+                c["cost"] += cost or 0.0
+                c["day_pl"] += p["day_pl"] or 0.0
+                c["accounts"].append(no[-4:])
+            positions.sort(key=lambda x: -(x["value"] or 0))
+            mgmt = "Robinhood-managed" if a.get("management_type") == "managed" else "Self-directed"
+            label = (a.get("nickname") or "").strip() or f"{kinds.get(a.get('brokerage_account_type'), a.get('brokerage_account_type', 'Account'))}"
+            out_accts.append({
+                "last4": no[-4:], "label": label, "kind": kinds.get(a.get("brokerage_account_type"), a.get("brokerage_account_type")),
+                "type": a.get("type"), "management": mgmt, "bot": is_bot,
+                "total": _num(pf.get("total_value")) or 0.0, "cash": _num(pf.get("cash")) or 0.0,
+                "equities": _num(pf.get("equity_value")) or 0.0, "crypto": _num(pf.get("crypto_value")) or 0.0,
+                "options": _num(pf.get("options_value")) or 0.0, "positions": positions,
+                "day_pl": sum(p["day_pl"] or 0 for p in positions),
+                "pl": sum(p["pl"] or 0 for p in positions), "error": str(res[2 * i]) if isinstance(res[2 * i], Exception) else None})
+        out_accts.sort(key=lambda x: -x["total"])
+        comb = sorted(combined.values(), key=lambda c: -c["value"])
+        for c in comb:
+            c["pl"] = c["value"] - c["cost"] if c["cost"] else None
+            c["plpc"] = c["value"] / c["cost"] - 1 if c["cost"] else None
+        tot = lambda k: sum(a[k] for a in out_accts)
+        return {"accounts": out_accts, "combined": comb,
+                "totals": {"total": tot("total"), "cash": tot("cash"), "equities": tot("equities"), "crypto": tot("crypto"),
+                           "options": tot("options"), "day_pl": tot("day_pl"), "pl": tot("pl"),
+                           "positions": sum(len(a["positions"]) for a in out_accts)},
+                "asof": datetime.now(NY).isoformat(timespec="seconds")}

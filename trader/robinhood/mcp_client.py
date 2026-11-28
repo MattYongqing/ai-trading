@@ -192,6 +192,23 @@ class RobinhoodMCP:
         return payload
 
 
+def _call_many_impl(self, pairs):
+    async def go(session):
+        out = []
+        for tool, args in pairs:
+            try:
+                res = await session.call_tool(tool, {k: v for k, v in (args or {}).items() if v is not None})
+                data = parse_result(res)
+                out.append(RuntimeError(f"Robinhood {tool} failed: {data}") if getattr(res, "isError", False) else data)
+            except Exception as e:  # one failed lookup shouldn't sink the rest
+                out.append(e)
+        return out
+    return self._run(go)
+
+
+RobinhoodMCP.call_many = _call_many_impl  # [(tool, args), ...] over ONE session -> [result or Exception, ...]
+
+
 def parse_result(res) -> Any:
     """MCP tool result -> Python data. Robinhood wraps replies as {"data": ..., "guide": ...}."""
     sc = getattr(res, "structuredContent", None)

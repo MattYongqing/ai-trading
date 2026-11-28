@@ -140,6 +140,7 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             "kill": kill_file(s.state_dir).read_text().strip() if kill_file(s.state_dir).exists() else None,
             "dry_run": s.dry_run, "next_run": next_run(s, clock), "broker": s.broker,
             "real_money": s.broker == "robinhood" and s.robinhood.live_orders and not s.dry_run,
+            "switcher": switcher(s),
             "last_run": runs[0] if runs else None, "last_rebalance": j.last_rebalance(),
             "last_orders": last_orders, "start_equity": start_equity, "risk_halt": s.risk.drawdown_halt_pct,
             "peak_equity": peak, "drawdown": eq / peak - 1 if peak else 0,
@@ -147,6 +148,14 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             "signals": signal_table(closes, s.strategy), "signal_asof": closes.index[-1].date().isoformat(),
             "strategy": to_dict(s)["strategy"], "turbo_cfg": to_dict(s)["turbo"], "turbo": turbo,
         }
+
+    def switcher(s: Settings) -> dict:
+        """Links between the paper (:8088) and Robinhood (:8089) dashboards."""
+        st = Path(s.state_dir)
+        rh_tokens = st / "robinhood_oauth.json" if s.broker == "robinhood" else st / "robinhood" / "robinhood_oauth.json"
+        return {"current": s.broker, "robinhood_connected": rh_tokens.exists(),
+                "paper_port": int(os.environ.get("DASHBOARD_PAPER_PORT", 8088)),
+                "robinhood_port": int(os.environ.get("DASHBOARD_ROBINHOOD_PORT", 8089))}
 
     def next_run(s: Settings, clock: dict) -> str:
         hh, mm = map(int, s.schedule.run_time.split(":"))

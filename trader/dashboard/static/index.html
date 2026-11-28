@@ -61,6 +61,9 @@ th:first-child,td:first-child,th.l,td.l{text-align:left}
 .seg{display:inline-flex;background:var(--panel2);border-radius:9px;padding:3px}
 .seg button{background:none;border:0;color:var(--muted);padding:5px 11px;font:700 13px inherit;cursor:pointer;border-radius:7px}
 .seg button.on{background:var(--panel);color:var(--text);box-shadow:var(--shadow)}
+.switcher a{padding:6px 13px;border-radius:7px;font-weight:800;font-size:14px;color:var(--muted);text-decoration:none;cursor:pointer;white-space:nowrap}
+.switcher a.on{background:var(--panel);color:var(--text);box-shadow:var(--shadow);cursor:default}
+.switcher a.off{opacity:.45}
 .btn{background:var(--panel);border:1px solid var(--line);color:var(--text);padding:8px 15px;border-radius:9px;font:700 14px inherit;cursor:pointer}
 .btn:hover{border-color:var(--dim)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -141,7 +144,11 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 <body>
 <header>
   <div class="bar">
-    <div class="brand"><span class="dot" id="liveDot"></span>Paper Trader</div>
+    <div class="brand"><span class="dot" id="liveDot"></span><span id="brandName">Paper Trader</span></div>
+    <div class="seg switcher" id="switcher">
+      <a data-b="alpaca" title="Alpaca paper account">📄 Paper</a>
+      <a data-b="robinhood" title="Robinhood Agentic account">🪶 Robinhood</a>
+    </div>
     <span class="pill ok" id="modePill">PAPER</span>
     <span class="pill" id="marketPill">Market —</span>
     <div class="spacer"></div>
@@ -485,7 +492,23 @@ document.querySelectorAll("#periodSeg button").forEach(b => b.onclick = () => {
   period = b.dataset.p; document.querySelectorAll("#periodSeg button").forEach(x=>x.classList.toggle("on",x===b)); loadEquity(); });
 
 /* ---------------- header + KPIs ---------------- */
+function renderSwitcher(){
+  const sw = S.switcher; if(!sw) return;
+  document.querySelectorAll("#switcher a").forEach(a => {
+    const b = a.dataset.b, port = b === "robinhood" ? sw.robinhood_port : sw.paper_port, here = b === sw.current;
+    a.classList.toggle("on", here);
+    const ready = b !== "robinhood" || sw.robinhood_connected;
+    a.classList.toggle("off", !here && !ready);
+    if(here){ a.removeAttribute("href"); return; }
+    if(!ready){ a.removeAttribute("href"); a.title = "Robinhood isn't connected yet: double-click 'Connect Robinhood.cmd' in the bot folder";
+      a.onclick = () => alertErr(new Error(a.title)); return; }
+    a.onclick = null;
+    a.href = `${location.protocol}//${location.hostname}:${port}/`;
+  });
+}
+
 function renderHeader(){
+  renderSwitcher();
   $("#marketPill").className = "pill " + (S.clock.is_open ? "ok" : "");
   $("#marketPill").textContent = S.clock.is_open ? "● Market open" : "Market closed";
   $("#liveDot").classList.toggle("off", !S.clock.is_open);
@@ -493,7 +516,7 @@ function renderHeader(){
     $("#modePill").textContent = S.real_money ? "ROBINHOOD · REAL MONEY" : "ROBINHOOD · SHADOW (no real orders)";
     $("#modePill").className = "pill " + (S.real_money ? "bad" : "warn");
     document.title = (S.real_money ? "💵 " : "") + "Robinhood Trader";
-    document.querySelector(".brand").lastChild.textContent = "Robinhood Trader";
+    $("#brandName").textContent = "Robinhood Trader";
   } else {
     $("#modePill").textContent = S.dry_run ? "PAPER · DRY RUN" : "PAPER";
     $("#modePill").className = "pill " + (S.dry_run ? "warn" : "ok");

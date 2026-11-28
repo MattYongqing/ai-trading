@@ -1,9 +1,10 @@
+# Linux server: to run as your user instead of root, create docker-compose.override.yml with
+#   services: {papertrader: {user: "1000:1000"}, dashboard: {user: "1000:1000"}}
 services:
   papertrader:
     build: .
     container_name: papertrader
     restart: unless-stopped
-    user: "1000:1000"               # Linux: match the owner of ./state (id -u). Remove this line on Windows.
     env_file: .env
     environment:
       TZ: America/New_York
@@ -15,7 +16,6 @@ services:
     build: .
     container_name: papertrader-dashboard
     restart: unless-stopped
-    user: "1000:1000"
     command: ["python", "-m", "trader", "dashboard", "--port", "8088"]
     env_file: .env
     environment:

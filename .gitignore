@@ -5,3 +5,4 @@ state/*
 __pycache__/
 .venv/
 .pytest_cache/
+docker-compose.override.yml

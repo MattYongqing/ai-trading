@@ -21,11 +21,20 @@ $triggers[1].Delay = "PT3M"   # give Docker Desktop a few minutes to start after
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
 
-Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Settings $settings `
-    -Description "Pulls the paper trader from GitHub and rebuilds Docker when there is new code." -Force | Out-Null
+$desc = "Pulls the paper trader from GitHub and rebuilds Docker when there is new code."
+try {
+    Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Settings $settings `
+        -Description $desc -Force | Out-Null
+    $when = "daily at 6:00 pm and at sign-in"
+} catch {
+    # Some Windows setups need admin rights for a sign-in trigger; fall back to the daily check only.
+    Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers[0] -Settings $settings `
+        -Description $desc -Force | Out-Null
+    $when = "daily at 6:00 pm (sign-in trigger needs admin rights; skipped)"
+}
 
 git config --global --add safe.directory ($PSScriptRoot -replace '\\', '/') 2>$null
 
-Write-Host "Installed '$name': daily at 6:00 pm and at sign-in."
+Write-Host "Installed '$name': $when."
 Write-Host "Running a first update now..."
 & $script -Force

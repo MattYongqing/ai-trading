@@ -102,11 +102,8 @@ open http://localhost:8099 (user `matt`, password `demo`).
 
 The code lives at https://github.com/MattYongqing/ai-trading.
 
-**Automatic (Windows):** run this once from the folder:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install-autoupdate.ps1
-```
+**Automatic (Windows):** double-click **`Install auto-update.cmd`** in the folder once (or run
+`powershell -ExecutionPolicy Bypass -File .\install-autoupdate.ps1`).
 
 That creates a scheduled task, "PaperTrader AutoUpdate", which runs `update.ps1` every day at 6:00 pm
 and when you sign in. It only rebuilds when GitHub has new code, never during market hours

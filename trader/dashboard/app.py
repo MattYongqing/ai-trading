@@ -1,0 +1,318 @@
+"""Web dashboard: live account view, strategy signals, bot activity, and settings.
+
+Read-mostly. The only things it can change are config.yaml (validated) and the kill
+switch. It never places trades itself, so it can't race the daemon.
+"""
+from __future__ import annotations
+
+import os
+import secrets
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+from .. import notify
+from ..backtest import run_backtest
+from ..config import Settings, coerce, load_settings, parse_raw, save_config, settings_label, to_dict
+from ..journal import Journal
+from ..risk import check_gates, kill_file, plan_orders
+from ..strategy import min_history, signal_table, target_weights
+
+NY = ZoneInfo("America/New_York")
+STATIC = Path(__file__).parent / "static"
+
+
+class Cache:
+    """Tiny TTL cache so page refreshes don't hammer Alpaca."""
+
+    def __init__(self):
+        self._d, self._lock = {}, threading.Lock()
+
+    def get(self, key, ttl, fn):
+        with self._lock:
+            hit = self._d.get(key)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
+        val = fn()
+        with self._lock:
+            self._d[key] = (time.time(), val)
+        return val
+
+
+def create_app(config_path: str | None = None, broker=None) -> FastAPI:
+    app = FastAPI(title="Paper Trader", docs_url=None, redoc_url=None)
+    security = HTTPBasic(realm="papertrader")
+    cache = Cache()
+    state = {"broker": broker}
+
+    def settings() -> Settings:
+        return load_settings(config_path)
+
+    user = os.environ.get("DASHBOARD_USER", "matt")
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    if not password:
+        raise RuntimeError("Set DASHBOARD_PASSWORD in .env before starting the dashboard")
+
+    def auth(creds: HTTPBasicCredentials = Depends(security)):
+        ok = secrets.compare_digest(creds.username.encode(), user.encode()) and \
+            secrets.compare_digest(creds.password.encode(), password.encode())
+        if not ok:
+            raise HTTPException(401, "Wrong username or password", headers={"WWW-Authenticate": "Basic"})
+
+    def csrf(request: Request):
+        # A custom header can't be sent cross-site without a CORS preflight, which we never allow.
+        if request.headers.get("x-dash") != "1":
+            raise HTTPException(403, "Missing X-Dash header")
+
+    def b():
+        if state["broker"] is None:
+            from ..broker import AlpacaBroker
+            state["broker"] = AlpacaBroker(settings())
+        return state["broker"]
+
+    def closes_for(s: Settings, days: int, ttl: int = 900) -> pd.DataFrame:
+        syms = tuple(sorted(set(s.strategy.universe + [s.strategy.safe_asset, "SPY"])))
+        return cache.get(("closes", syms, days, s.data_feed), ttl, lambda: b().daily_closes(list(syms), days))
+
+    def completed(closes: pd.DataFrame) -> pd.DataFrame:
+        today = pd.Timestamp.now(tz=NY).tz_localize(None).normalize()
+        return closes[closes.index < today]
+
+    @app.exception_handler(Exception)
+    async def errors(request, exc):  # show the reason in the UI instead of a blank 500
+        return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+
+    @app.get("/", dependencies=[Depends(auth)])
+    def index():
+        return FileResponse(STATIC / "index.html")
+
+    # ------------------------------------------------------------------ state
+    @app.get("/api/state", dependencies=[Depends(auth)])
+    def api_state():
+        s = settings()
+        acct = cache.get("acct", 10, lambda: b().account())
+        clock = cache.get("clock", 30, lambda: b().clock())
+        positions = cache.get("pos", 10, lambda: b().positions_detail())
+        j = Journal(s.state_dir)
+        runs = [r for r in j.recent_runs(30) if r["kind"] in ("live", "dry")][:1]
+        last_targets = runs[0]["targets"] if runs else {}
+
+        eq = acct["equity"]
+        for p in positions:
+            p["weight"] = p["market_value"] / eq if eq else 0
+            p["target"] = last_targets.get(p["symbol"], 0.0)
+        for sym, w in last_targets.items():  # targets we don't hold yet
+            if not any(p["symbol"] == sym for p in positions):
+                positions.append({"symbol": sym, "qty": 0, "market_value": 0, "weight": 0, "target": w,
+                                  "price": None, "avg_entry": None, "unrealized_pl": 0, "unrealized_plpc": 0,
+                                  "intraday_pl": 0, "change_today": None, "cost_basis": 0})
+        positions.sort(key=lambda p: -(p["market_value"] or 0))
+
+        closes = completed(closes_for(s, min_history(s.strategy) + 10))
+        age = (pd.Timestamp.now(tz=NY).tz_localize(None).normalize() - closes.index[-1]).days
+        gate = check_gates(equity=eq, last_equity=acct["last_equity"], peak_equity=j.peak_equity(),
+                           risk=s.risk, state_dir=s.state_dir, market_open=clock["is_open"],
+                           data_age_days=age, engage=False)
+        peak = max(j.peak_equity(), eq)
+        return {
+            "now": datetime.now(NY).isoformat(timespec="seconds"),
+            "account": acct, "clock": clock, "positions": positions,
+            "invested": sum(p["market_value"] or 0 for p in positions),
+            "unrealized_pl": sum(p["unrealized_pl"] or 0 for p in positions),
+            "kill": kill_file(s.state_dir).read_text().strip() if kill_file(s.state_dir).exists() else None,
+            "dry_run": s.dry_run, "next_run": next_run(s, clock),
+            "last_run": runs[0] if runs else None, "last_rebalance": j.last_rebalance(),
+            "peak_equity": peak, "drawdown": eq / peak - 1 if peak else 0,
+            "gates": {"can_trade": gate.can_trade, "can_buy": gate.can_buy, "reasons": gate.reasons},
+            "signals": signal_table(closes, s.strategy), "signal_asof": closes.index[-1].date().isoformat(),
+            "strategy": to_dict(s)["strategy"],
+        }
+
+    def next_run(s: Settings, clock: dict) -> str:
+        hh, mm = map(int, s.schedule.run_time.split(":"))
+        now = datetime.now(NY)
+        j = Journal(s.state_dir)
+        if clock["is_open"]:
+            today_run = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            close = datetime.fromisoformat(clock["next_close"]).astimezone(NY)
+            if not j.ran_today(now.date().isoformat()) and today_run < close:
+                return max(today_run, now).isoformat(timespec="minutes")
+        nxt = datetime.fromisoformat(clock["next_open"]).astimezone(NY)
+        if nxt.date() == now.date() and j.ran_today(now.date().isoformat()):
+            nxt += timedelta(days=1)
+        return nxt.replace(hour=hh, minute=mm, second=0, microsecond=0).isoformat(timespec="minutes")
+
+    # ------------------------------------------------------------------ charts & activity
+    @app.get("/api/equity", dependencies=[Depends(auth)])
+    def api_equity(period: str = "1M"):
+        tf = {"1D": "5Min", "1W": "1H", "1M": "1D", "3M": "1D", "1A": "1D", "all": "1D"}.get(period)
+        if not tf:
+            raise HTTPException(400, "bad period")
+        hist = cache.get(("hist", period), 60 if period in ("1D", "1W") else 600,
+                         lambda: b().portfolio_history(period, tf))
+        return {"period": period, "points": [[t * 1000, e] for t, e in hist]}
+
+    @app.get("/api/activity", dependencies=[Depends(auth)])
+    def api_activity():
+        s = settings()
+        j = Journal(s.state_dir)
+        return {"runs": j.recent_runs(60), "journal_orders": j.recent_orders(100),
+                "broker_orders": cache.get("orders", 20, lambda: b().recent_orders(50))}
+
+    # ------------------------------------------------------------------ settings
+    @app.get("/api/config", dependencies=[Depends(auth)])
+    def api_config():
+        return to_dict(settings())
+
+    @app.post("/api/config", dependencies=[Depends(auth), Depends(csrf)])
+    async def api_save_config(request: Request):
+        new = await request.json()
+        old = to_dict(settings())
+        try:
+            s = save_config(new, config_path)
+        except (ValueError, TypeError) as e:
+            raise HTTPException(400, str(e))
+        changes = diff(old, to_dict(s))
+        if changes:
+            j = Journal(settings().state_dir)
+            j.log_run("config", cache.get("acct", 10, lambda: b().account())["equity"], False, None,
+                      ["Settings changed from dashboard:"] + changes)
+            notify.send(s, "⚙️ Settings changed from dashboard:\n" + "\n".join(changes))
+        return {"ok": True, "changes": changes, "config": to_dict(s)}
+
+    @app.post("/api/preview", dependencies=[Depends(auth), Depends(csrf)])
+    async def api_preview(request: Request):
+        """What the bot would do right now with the given (unsaved) settings. Places nothing."""
+        body = await request.json()
+        s = with_overrides(settings(), body.get("config"))
+        acct, j = b().account(), Journal(s.state_dir)
+        positions = {p["symbol"]: p["market_value"] for p in b().positions_detail()}
+        closes = completed(closes_for(s, min_history(s.strategy) + 10))
+        targets = target_weights(closes, s.strategy)
+        age = (pd.Timestamp.now(tz=NY).tz_localize(None).normalize() - closes.index[-1]).days
+        gate = check_gates(equity=acct["equity"], last_equity=acct["last_equity"], peak_equity=j.peak_equity(),
+                           risk=s.risk, state_dir=s.state_dir, market_open=True, data_age_days=age, engage=False)
+        orders = plan_orders(target=targets, positions=positions, equity=acct["equity"], cash=acct["cash"],
+                             risk=s.risk, safe_asset=s.strategy.safe_asset, can_buy=gate.can_buy)
+        return {"targets": targets, "orders": [o.__dict__ for o in orders], "gates": gate.reasons,
+                "signals": signal_table(closes, s.strategy)}
+
+    @app.post("/api/backtest", dependencies=[Depends(auth), Depends(csrf)])
+    async def api_backtest(request: Request):
+        body = await request.json()
+        s = with_overrides(settings(), body.get("config"))
+        start = pd.Timestamp(body.get("start", "2016-01-01"))
+        days = (pd.Timestamp.now() - start).days + 400
+        closes = closes_for(s, int(days / 1.6), ttl=6 * 3600)
+        r = run_backtest(closes, s, cost_bps=float(body.get("cost_bps", 5)), start=start)
+        wk = pd.concat([r.equity, r.benchmark], axis=1).resample("W").last().dropna()
+        cfg = to_dict(s)
+        exp_id = Journal(settings().state_dir).log_experiment(
+            "backtest", settings_label(cfg), cfg, {"start": str(start.date()), "cost_bps": float(body.get("cost_bps", 5))},
+            {"strategy": r.stats, "benchmark": r.bench_stats})
+        return {"experiment_id": exp_id, "stats": r.stats, "bench_stats": r.bench_stats,
+                "series": {"strategy": [[int(t.timestamp() * 1000), v] for t, v in wk.iloc[:, 0].items()],
+                           "benchmark": [[int(t.timestamp() * 1000), v] for t, v in wk.iloc[:, 1].items()]},
+                "held": {k: float(v) for k, v in (r.weights > 0.01).mean().sort_values(ascending=False).items() if v > 0}}
+
+    @app.post("/api/walkforward", dependencies=[Depends(auth), Depends(csrf)])
+    async def api_walkforward(request: Request):
+        from ..walkforward import verdict, walk_forward
+        body = await request.json()
+        s = with_overrides(settings(), body.get("config"))
+        start = pd.Timestamp(body.get("start", "2016-01-01"))
+        days = (pd.Timestamp.now() - start).days + 400
+        closes = closes_for(s, int(days / 1.6), ttl=6 * 3600)
+        try:
+            r = walk_forward(closes, s, train_years=int(body.get("train_years", 3)),
+                             test_years=int(body.get("test_years", 1)),
+                             cost_bps=float(body.get("cost_bps", 5)), start=start)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        wk = lambda eq: [[int(t.timestamp() * 1000), v] for t, v in eq.resample("W").last().dropna().items()]
+        cfg = to_dict(s)
+        exp_id = Journal(settings().state_dir).log_experiment(
+            "walkforward", settings_label(cfg), cfg,
+            {"start": str(start.date()), "cost_bps": float(body.get("cost_bps", 5)),
+             "train_years": int(body.get("train_years", 3)), "test_years": int(body.get("test_years", 1))},
+            {**r.stats, "verdict": verdict(r), "hindsight_label": r.hindsight_label, "folds": len(r.folds)})
+        return {"experiment_id": exp_id, "stats": r.stats, "folds": r.folds, "hindsight_label": r.hindsight_label,
+                "grid_size": r.grid_size, "verdict": verdict(r),
+                "series": {"out_of_sample": wk(r.oos_equity), "hindsight": wk(r.hindsight_equity),
+                           "current": wk(r.current_equity), "benchmark": wk(r.benchmark)}}
+
+    @app.get("/api/experiments", dependencies=[Depends(auth)])
+    def api_experiments():
+        return {"experiments": Journal(settings().state_dir).experiments(), "current": to_dict(settings())}
+
+    @app.post("/api/experiments/{exp_id}/note", dependencies=[Depends(auth), Depends(csrf)])
+    async def api_experiment_note(exp_id: int, request: Request):
+        body = await request.json()
+        if not Journal(settings().state_dir).set_experiment_note(exp_id, str(body.get("note", ""))):
+            raise HTTPException(404, "No such experiment")
+        return {"ok": True}
+
+    @app.post("/api/experiments/{exp_id}/delete", dependencies=[Depends(auth), Depends(csrf)])
+    def api_experiment_delete(exp_id: int):
+        if not Journal(settings().state_dir).delete_experiment(exp_id):
+            raise HTTPException(404, "No such experiment")
+        return {"ok": True}
+
+    def with_overrides(base: Settings, cfg: dict | None) -> Settings:
+        if not cfg:
+            return base
+        try:
+            s = parse_raw(coerce(cfg))
+        except (ValueError, TypeError) as e:
+            raise HTTPException(400, str(e))
+        s.state_dir, s.api_key, s.secret_key = base.state_dir, base.api_key, base.secret_key
+        return s
+
+    # ------------------------------------------------------------------ controls
+    @app.post("/api/kill", dependencies=[Depends(auth), Depends(csrf)])
+    async def api_kill(request: Request):
+        body = await request.json()
+        s = settings()
+        kill_file(s.state_dir).write_text(f"Kill from dashboard at {datetime.now(NY):%Y-%m-%d %H:%M} ET\n")
+        msg = "🛑 Kill switch ON (dashboard)."
+        if body.get("flatten"):
+            b().flatten()
+            msg += " All positions closed and open orders canceled."
+        Journal(s.state_dir).log_run("control", b().account()["equity"], False, None, [msg])
+        notify.send(s, msg)
+        return {"ok": True, "message": msg}
+
+    @app.post("/api/resume", dependencies=[Depends(auth), Depends(csrf)])
+    async def api_resume(request: Request):
+        body = await request.json()
+        s = settings()
+        kill_file(s.state_dir).unlink(missing_ok=True)
+        j = Journal(s.state_dir)
+        notes = ["✅ Kill switch off (dashboard)."]
+        if body.get("reset_peak"):
+            j.db.execute("DELETE FROM equity")
+            j.db.commit()
+            notes.append("Peak equity reset.")
+        j.log_run("control", b().account()["equity"], False, None, notes)
+        notify.send(s, " ".join(notes))
+        return {"ok": True}
+
+    return app
+
+
+def diff(old: dict, new: dict, prefix: str = "") -> list[str]:
+    out = []
+    for k in new:
+        a, c = old.get(k), new[k]
+        if isinstance(c, dict):
+            out += diff(a or {}, c, f"{prefix}{k}.")
+        elif a != c:
+            out.append(f"{prefix}{k}: {a} → {c}")
+    return out

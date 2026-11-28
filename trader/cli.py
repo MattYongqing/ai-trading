@@ -1,0 +1,236 @@
+"""Command line: python -m trader <command>"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from . import notify
+from .config import load_settings
+from .journal import Journal
+from .risk import kill_file
+
+NY = ZoneInfo("America/New_York")
+log = logging.getLogger("trader")
+
+
+def _broker(s):
+    from .broker import AlpacaBroker
+    return AlpacaBroker(s)
+
+
+def cmd_run(s, args):
+    from .engine import run_once
+    if args.dry_run:
+        s.dry_run = True
+    res = run_once(s, _broker(s), Journal(s.state_dir), force_rebalance=args.force)
+    print(f"Equity ${res.equity:,.2f}  rebalanced={res.rebalanced}  traded={res.traded}")
+    if res.targets:
+        print("Targets:", ", ".join(f"{k} {v:.0%}" for k, v in sorted(res.targets.items(), key=lambda kv: -kv[1])))
+    for o in res.orders:
+        print("  ", o)
+    for n in res.notes:
+        print("  -", n)
+
+
+def cmd_status(s, args):
+    b = _broker(s)
+    snap = b.snapshot()
+    j = Journal(s.state_dir)
+    print(f"Equity     ${snap.equity:,.2f}  (prev close ${snap.last_equity:,.2f}, "
+          f"{snap.equity / snap.last_equity - 1:+.2%} today)" if snap.last_equity else f"Equity ${snap.equity:,.2f}")
+    print(f"Cash       ${snap.cash:,.2f}")
+    print(f"Market     {'OPEN' if snap.market_open else 'closed'}")
+    print(f"Kill sw.   {'ON — ' + kill_file(s.state_dir).read_text().strip() if kill_file(s.state_dir).exists() else 'off'}")
+    print(f"Last rebal {j.last_rebalance() or 'never'}   Peak equity ${j.peak_equity():,.2f}")
+    print("Positions:")
+    for sym, mv in sorted(snap.positions.items(), key=lambda kv: -kv[1]):
+        print(f"  {sym:6} ${mv:>12,.2f}  {mv / snap.equity:6.1%}")
+    if not snap.positions:
+        print("  (none)")
+
+
+def cmd_backtest(s, args):
+    from .backtest import format_report, run_backtest
+    if args.csv:
+        closes = pd.read_csv(args.csv, index_col=0, parse_dates=True)
+    else:
+        start = pd.Timestamp(args.start)
+        days = (pd.Timestamp.now() - start).days + 400  # extra year+ of warm-up for the 200-day average
+        symbols = sorted(set(s.strategy.universe + [s.strategy.safe_asset, args.benchmark]))
+        closes = _broker(s).daily_closes(symbols, int(days / 1.6))
+    r = run_backtest(closes, s, cost_bps=args.cost_bps, benchmark=args.benchmark,
+                     start=None if args.csv else args.start)
+    print(format_report(r))
+    _log_experiment(s, "backtest", {"start": args.start, "cost_bps": args.cost_bps, "csv": args.csv},
+                    {"strategy": r.stats, "benchmark": r.bench_stats})
+    out = s.state_dir / "backtest_equity.csv"
+    pd.concat([r.equity, r.benchmark], axis=1).to_csv(out)
+    print(f"\nEquity curves saved to {out}")
+
+
+def _log_experiment(s, kind, inputs, stats):
+    from .config import settings_label, to_dict
+    cfg = to_dict(s)
+    exp_id = Journal(s.state_dir).log_experiment(kind, settings_label(cfg), cfg, inputs, stats)
+    print(f"\nSaved as experiment #{exp_id} (see the dashboard's Experiments tab).")
+
+
+def _history(s, start: str, benchmark: str = "SPY") -> pd.DataFrame:
+    days = (pd.Timestamp.now() - pd.Timestamp(start)).days + 400
+    symbols = sorted(set(s.strategy.universe + [s.strategy.safe_asset, benchmark]))
+    return _broker(s).daily_closes(symbols, int(days / 1.6))
+
+
+def cmd_walkforward(s, args):
+    from .walkforward import format_report, walk_forward
+    closes = pd.read_csv(args.csv, index_col=0, parse_dates=True) if args.csv else _history(s, args.start)
+    r = walk_forward(closes, s, train_years=args.train_years, test_years=args.test_years,
+                     cost_bps=args.cost_bps, start=None if args.csv else args.start)
+    print(format_report(r))
+    from .walkforward import verdict
+    _log_experiment(s, "walkforward", {"start": args.start, "cost_bps": args.cost_bps, "csv": args.csv,
+                                       "train_years": args.train_years, "test_years": args.test_years},
+                    {**r.stats, "verdict": verdict(r), "hindsight_label": r.hindsight_label, "folds": len(r.folds)})
+
+
+def cmd_kill(s, args):
+    kill_file(s.state_dir).write_text(f"Manual kill at {datetime.now(NY):%Y-%m-%d %H:%M} ET\n")
+    msg = "🛑 Kill switch ON. No trading until `resume`."
+    if args.flatten:
+        _broker(s).flatten()
+        msg += " All positions closed and open orders canceled."
+    print(msg)
+    notify.send(s, msg)
+
+
+def cmd_resume(s, args):
+    kf = kill_file(s.state_dir)
+    if kf.exists():
+        print("Clearing:", kf.read_text().strip())
+        kf.unlink()
+    if args.reset_peak:
+        j = Journal(s.state_dir)
+        j.db.execute("DELETE FROM equity")
+        j.db.commit()
+        print("Peak equity reset (drawdown halt measures from today).")
+    print("✅ Kill switch off.")
+    notify.send(s, "✅ Paper trader resumed.")
+
+
+def weekly_report(s) -> str:
+    j = Journal(s.state_dir)
+    series = j.equity_series()
+    since = (datetime.now(NY) - timedelta(days=7)).date().isoformat()
+    lines = ["📊 Weekly paper-trading report"]
+    if len(series) >= 2:
+        df = pd.Series({d: e for d, e in series})
+        start_eq = df[df.index < since].iloc[-1] if (df.index < since).any() else df.iloc[0]
+        lines.append(f"Equity ${df.iloc[-1]:,.2f}  week {df.iloc[-1] / start_eq - 1:+.2%}  "
+                     f"since start {df.iloc[-1] / df.iloc[0] - 1:+.2%}")
+        lines.append(f"Max drawdown since start {(df / df.cummax() - 1).min():.1%}  ({len(df)} trading days logged)")
+    orders = j.orders_since(since)
+    lines.append(f"Orders this week: {len(orders)}")
+    for ts, sym, side, notional, close_all, status in orders:
+        lines.append(f"  {ts[:10]} {side.upper():4} {sym:5} {'ALL' if close_all else f'${notional:,.0f}'} [{status}]")
+    if kill_file(s.state_dir).exists():
+        lines.append("⚠️ Kill switch is ON: " + kill_file(s.state_dir).read_text().strip())
+    return "\n".join(lines)
+
+
+def cmd_report(s, args):
+    text = weekly_report(s)
+    print(text)
+    if args.send:
+        notify.send(s, text)
+
+
+def cmd_daemon(s, args):
+    """Run forever: once per trading day at schedule.run_time (ET), plus the weekly report.
+    config.yaml is re-read every loop, so edits from the dashboard apply to the next run."""
+    from .engine import run_once
+    b, j = _broker(s), Journal(s.state_dir)
+    log.info("Daemon started. Runs at %s ET on trading days. dry_run=%s", s.schedule.run_time, s.dry_run)
+    notify.send(s, f"🤖 Paper trader started (runs {s.schedule.run_time} ET, dry_run={s.dry_run}).")
+    closed_day, bad_config = None, False  # remember holidays so we don't poll the clock all evening
+    while True:
+        try:
+            s = load_settings(args.config)
+            bad_config = False
+        except Exception as e:  # keep last good settings; alert once
+            if not bad_config:
+                log.error("config.yaml invalid, keeping previous settings: %s", e)
+                notify.send(s, f"⚠️ config.yaml invalid, using previous settings: {e}")
+            bad_config = True
+        hh, mm = map(int, s.schedule.run_time.split(":"))
+        now = datetime.now(NY)
+        today = now.date().isoformat()
+        try:
+            if (now.hour * 60 + now.minute >= hh * 60 + mm and today != closed_day
+                    and not j.ran_today(today)):
+                clock = b.trading.get_clock()
+                if not clock.is_open:
+                    closed_day = today
+                else:
+                    run_once(s, b, j)
+                    if now.strftime("%a").lower() == s.schedule.report_day.lower()[:3]:
+                        notify.send(s, weekly_report(s))
+        except Exception as e:
+            log.exception("Run failed")
+            notify.send(s, f"⚠️ Paper trader run failed: {e}")
+            time.sleep(600)  # don't hammer on repeated failures
+        time.sleep(30)
+
+
+def cmd_dashboard(s, args):
+    import uvicorn
+    from .dashboard.app import create_app
+    uvicorn.run(create_app(args.config), host=args.host, port=args.port, log_level="warning")
+
+
+def main(argv=None):
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    p = argparse.ArgumentParser(prog="trader", description="Alpaca paper-trading bot")
+    p.add_argument("--config", help="path to config.yaml")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="run one trading cycle now")
+    r.add_argument("--dry-run", action="store_true", help="plan orders but don't submit")
+    r.add_argument("--force", action="store_true", help="rebalance even if not a rebalance day")
+    sub.add_parser("status", help="account, positions, kill-switch state")
+    bt = sub.add_parser("backtest", help="test the strategy on history")
+    bt.add_argument("--start", default="2016-01-01")
+    bt.add_argument("--csv", help="use a CSV of daily closes instead of Alpaca data")
+    bt.add_argument("--cost-bps", type=float, default=5.0)
+    bt.add_argument("--benchmark", default="SPY")
+    wf = sub.add_parser("walkforward", help="out-of-sample test: does tuning hold up on unseen years?")
+    wf.add_argument("--start", default="2016-01-01")
+    wf.add_argument("--csv", help="use a CSV of daily closes instead of Alpaca data")
+    wf.add_argument("--train-years", type=int, default=3)
+    wf.add_argument("--test-years", type=int, default=1)
+    wf.add_argument("--cost-bps", type=float, default=5.0)
+    k = sub.add_parser("kill", help="stop all trading")
+    k.add_argument("--flatten", action="store_true", help="also sell everything")
+    rs = sub.add_parser("resume", help="clear the kill switch")
+    rs.add_argument("--reset-peak", action="store_true", help="restart drawdown tracking from today")
+    rp = sub.add_parser("report", help="weekly summary")
+    rp.add_argument("--send", action="store_true", help="also send to Telegram")
+    sub.add_parser("daemon", help="run on schedule forever (for Docker)")
+    d = sub.add_parser("dashboard", help="web dashboard")
+    d.add_argument("--host", default="0.0.0.0")
+    d.add_argument("--port", type=int, default=8088)
+
+    args = p.parse_args(argv)
+    s = load_settings(args.config)
+    {"run": cmd_run, "status": cmd_status, "backtest": cmd_backtest, "kill": cmd_kill,
+     "resume": cmd_resume, "report": cmd_report, "daemon": cmd_daemon,
+     "dashboard": cmd_dashboard, "walkforward": cmd_walkforward}[args.cmd](s, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

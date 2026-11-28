@@ -1,0 +1,180 @@
+# Paper Trader
+
+A small, rules-based trading bot for an **Alpaca paper account**. It runs once per
+trading day at 3:45 pm ET, rebalances weekly, and sends Telegram alerts. The code
+only connects to Alpaca's paper endpoint: `paper=True` is hard-coded in `trader/broker.py`.
+
+## The strategy (trend-filtered momentum rotation)
+
+Universe: SPY, QQQ, IWM, EFA, EEM, VNQ, TLT, IEF, GLD, DBC. Once a week:
+
+1. Score each ETF by the average of its 1-, 3- and 6-month returns.
+2. Drop any ETF below its 200-day moving average, or with a negative score.
+3. Hold the top 3 survivors at about 33% each. Empty slots go to T-bills (BIL).
+
+Trend filter options (`strategy.trend_filter`): `price_sma` (default) requires price above its
+200-day average; `sma_cross` instead requires the 50-day average above the 200-day (the classic
+"golden cross"), which reacts more slowly and trades less.
+
+Two more options, both off by default. Test them with the walk-forward test before switching:
+
+- `strategy.weighting: inverse_vol` sizes positions by risk instead of equal dollars. Calmer ETFs get
+  more money, so each holding contributes similar risk (measured over `vol_window`, 63 days by default).
+  The 40% position cap still applies, and any overflow goes to BIL.
+- `strategy.abs_momentum: safe_asset` requires an ETF's score to beat T-bills (BIL's own score), not
+  just be positive. This is Gary Antonacci's original dual-momentum rule.
+
+Signals use completed daily closes only (never today's partial bar). This is a
+well-known textbook approach, chosen because it is simple and easy to check. It is
+**not** a proven edge. Backtest it on real data before trusting it with anything.
+
+## Safety layers
+
+| Guard | Default | What happens |
+|---|---|---|
+| Paper only | hard-coded | Live trading needs a deliberate code change |
+| No margin | always | Buys are funded from cash + sell proceeds only |
+| Cash buffer | 2% | Never fully invested |
+| Position cap | 40% | Overflow goes to BIL |
+| Daily loss | −3% vs yesterday | Buys paused that day; sells still allowed |
+| Drawdown halt | −15% from peak | Kill switch turns on; needs `resume` |
+| Kill switch | `state/KILL` file | No trading at all |
+| Stale data | > 5 days old | Run skipped |
+| Order cap | 20 per run | Run aborted |
+| Churn filter | $25 or 1% of equity | Small adjustments skipped |
+
+## Setup
+
+1. Create a free Alpaca account at https://alpaca.markets. Switch to **Paper Trading**
+   and generate API keys. Paper accounts start with $100k; you can reset the balance
+   in the dashboard, for example to $10k to match what you would really use.
+2. `cp .env.example .env` and paste the paper keys. Also `cp config.example.yaml config.yaml`
+   (your own settings file; git never overwrites it). Telegram is optional: use
+   @BotFather for a token, then message the bot and read your chat id from
+   `https://api.telegram.org/bot<TOKEN>/getUpdates`.
+3. Test locally:
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python -m trader status                     # checks keys + shows the account
+python -m trader backtest --start 2016-01-01   # real history vs SPY
+python -m trader run --dry-run --force      # shows the orders it would place now
+```
+
+4. Deploy on the home server:
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+## Dashboard
+
+A web page at `http://<server-ip>:8088` showing:
+
+- **Overview:** equity, today's P/L, account-value chart (1D to all), allocation, and
+  every position with cost, P/L, and current weight compared with target.
+- **Strategy:** the live signal board (each ETF's returns, score, trend filter and the
+  reason it is or isn't held), the risk guards, and a preview of the orders the bot would
+  place right now.
+- **Bot activity:** a log of every run, decision, order, settings change and kill-switch
+  action, plus fills from Alpaca.
+- **Settings:** every parameter with an explanation. You can preview orders or backtest the
+  edited settings before saving. Saved settings apply at the bot's next run; no restart needed.
+
+The page refreshes every 15 seconds. The dashboard can't place trades itself; it can only
+change settings and turn the kill switch on or off (optionally selling everything).
+
+Setup: add `DASHBOARD_PASSWORD=...` (and optionally `DASHBOARD_USER`) to `.env`, then
+`docker compose up -d --build`. Both containers start: `papertrader` (the bot) and
+`papertrader-dashboard`. To run it without Docker: `python -m trader dashboard`, then open
+http://localhost:8088.
+
+**Keep it private.** It uses a password, but the connection isn't encrypted on its own.
+Reach it over your LAN or Tailscale, or put it behind Cloudflare Access if you route it
+through your tunnel. Don't expose port 8088 directly to the internet.
+
+To try the dashboard with fake data (no Alpaca keys): `python tests/demo_dashboard.py`, then
+open http://localhost:8099 (user `matt`, password `demo`).
+
+## Updating
+
+The code lives at https://github.com/MattYongqing/ai-trading. To get the latest version:
+
+```powershell
+.\update.ps1        # Windows
+./update.sh         # Linux server
+```
+
+That runs `git pull` and rebuilds the containers. Your `.env` (keys), `config.yaml` (settings) and
+`state/` (journal, experiments, kill switch) are not in git, so updates never touch them. New settings
+added in an update use their defaults until you change them on the dashboard.
+
+## Day-to-day commands
+
+Run these inside the container with `docker compose exec papertrader python -m trader <cmd>`,
+or locally with `python -m trader <cmd>`.
+
+| Command | Does |
+|---|---|
+| `status` | Equity, positions, kill-switch state |
+| `report [--send]` | Weekly summary (also sent automatically on Fridays) |
+| `run [--dry-run] [--force]` | One cycle now (market must be open) |
+| `kill [--flatten]` | Stop trading; `--flatten` also sells everything |
+| `resume [--reset-peak]` | Clear the kill switch |
+| `backtest [--start] [--cost-bps] [--csv]` | Historical test; curves go to `state/backtest_equity.csv` |
+| `walkforward [--start] [--train-years 3] [--test-years 1]` | Out-of-sample test of whether tuning holds up |
+
+## Tuning
+
+Use the dashboard's Settings tab, or edit `config.yaml` directly. Either way, the bot picks up the
+change at its next run. Re-run the backtest after any change.
+Set `dry_run: true` to watch the bot's decisions for a while without placing orders.
+
+## Walk-forward test (is my tuning real?)
+
+`python -m trader walkforward`, or **Walk-forward test** on the dashboard's Settings tab.
+
+It backtests 32 sensible combinations (top 3 or 4, weekly or monthly, a 150- or 200-day
+average, price filter or crossover, equal or risk-based sizing). Then for each year it picks the combination that did best over
+the **previous 3 years** and records how it did in the year it **hadn't seen**. The stitched result is
+the honest "out-of-sample" line. Compare it with:
+
+- **Best in hindsight:** the top combination chosen by looking at the whole period. This is what
+  you get by tuning in the backtest, and it always looks better than reality.
+- **Your current settings** and **SPY buy & hold**.
+
+If "best in hindsight" beats "out-of-sample" by a lot, the tuning is fitting noise. Keep simple
+settings and don't chase the backtest. The verdict box says this in plain words.
+
+## Experiment log
+
+Every backtest and walk-forward run, from the dashboard or the command line, is saved with its exact
+settings, test dates and results. Open the dashboard's **Experiments** tab to:
+
+- see all runs side by side (CAGR, Sharpe, max drawdown, difference from SPY),
+- tick two runs to compare them; it shows only the settings that differ and how each result changed,
+- add a note to a run ("baseline", "risk-sized test", and so on),
+- **Load** a run's settings into the Settings tab, then Save if you want to use them.
+
+Good habit: decide what result would convince you *before* testing, and only switch live settings when
+the walk-forward test agrees, not just the backtest.
+
+## Known limits
+
+- Runs at 3:45 pm ET, so it skips half-days when the market closes at 1 pm (orders
+  wait until the next full trading day).
+- Market orders fill at paper prices. Real fills include spread and slippage
+  (the backtest charges 5 bps per trade by default).
+- Taxes are not modeled. Weekly rotation in a taxable account produces short-term gains.
+- A failed run sends an alert. It retries 10 minutes later only if it failed before
+  placing any orders, so it never double-trades.
+
+## Tests
+
+```bash
+pip install pytest httpx && python -m pytest -q tests/test_trader.py
+```
+
+Not investment advice. This is a learning and paper-trading tool.

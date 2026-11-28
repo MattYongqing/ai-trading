@@ -1,0 +1,27 @@
+services:
+  papertrader:
+    build: .
+    container_name: papertrader
+    restart: unless-stopped
+    user: "1000:1000"               # Linux: match the owner of ./state (id -u). Remove this line on Windows.
+    env_file: .env
+    environment:
+      TZ: America/New_York
+    volumes:
+      - ./state:/app/state          # journal.db, KILL switch file, backtest output
+      - ./config.yaml:/app/config.yaml   # writable: the dashboard saves settings here
+
+  dashboard:
+    build: .
+    container_name: papertrader-dashboard
+    restart: unless-stopped
+    user: "1000:1000"
+    command: ["python", "-m", "trader", "dashboard", "--port", "8088"]
+    env_file: .env
+    environment:
+      TZ: America/New_York
+    ports:
+      - "8088:8088"                 # open http://<server-ip>:8088 (keep it on your LAN / Tailscale)
+    volumes:
+      - ./state:/app/state
+      - ./config.yaml:/app/config.yaml

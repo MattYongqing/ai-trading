@@ -1,0 +1,399 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from trader.backtest import run_backtest
+from trader.broker import AccountSnapshot
+from trader.config import RiskConfig, Settings, StrategyConfig, validate
+from trader.engine import run_once
+from trader.journal import Journal
+from trader.risk import cap_weights, check_gates, kill_file, plan_orders
+from trader.strategy import is_rebalance_day, target_weights
+
+UNIVERSE = ["SPY", "QQQ", "IWM", "EFA", "EEM", "VNQ", "TLT", "IEF", "GLD", "DBC"]
+
+
+def synthetic_closes(days=900, seed=1, trends=None, end="2026-11-26"):
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(end=end, periods=days)
+    trends = trends or {}
+    data = {}
+    for i, sym in enumerate(UNIVERSE + ["BIL"]):
+        drift = trends.get(sym, 0.0002 * (i - 5))
+        vol = 0.0003 if sym == "BIL" else 0.01
+        data[sym] = 100 * np.exp(np.cumsum(drift + vol * rng.standard_normal(days)))
+    return pd.DataFrame(data, index=idx)
+
+
+def settings(tmp_path, **risk):
+    s = Settings(state_dir=tmp_path)
+    for k, v in risk.items():
+        setattr(s.risk, k, v)
+    return s
+
+
+# ---------- strategy ----------
+
+def test_picks_strongest_uptrends():
+    closes = synthetic_closes(trends={"QQQ": 0.002, "GLD": 0.0015, "SPY": 0.001})
+    w = target_weights(closes, StrategyConfig())
+    assert set(w) == {"QQQ", "GLD", "SPY"}
+    assert all(abs(v - 1 / 3) < 1e-9 for v in w.values())
+
+
+def test_all_downtrends_go_to_tbills():
+    closes = synthetic_closes(trends={s: -0.001 for s in UNIVERSE})
+    assert target_weights(closes, StrategyConfig()) == {"BIL": 1.0}
+
+
+def test_partial_qualifiers_fill_rest_with_tbills():
+    t = {s: -0.001 for s in UNIVERSE}
+    t["GLD"] = 0.002
+    w = target_weights(synthetic_closes(trends=t), StrategyConfig())
+    assert w == pytest.approx({"GLD": 1 / 3, "BIL": 2 / 3})
+
+
+def test_not_enough_history_raises():
+    with pytest.raises(ValueError):
+        target_weights(synthetic_closes(days=100), StrategyConfig())
+
+
+def test_rebalance_calendar():
+    d = pd.Timestamp
+    assert is_rebalance_day(d("2026-11-23"), None, "weekly")
+    assert not is_rebalance_day(d("2026-11-25"), d("2026-11-23"), "weekly")
+    assert is_rebalance_day(d("2026-11-30"), d("2026-11-26"), "weekly")
+    assert not is_rebalance_day(d("2026-11-30"), d("2026-11-02"), "monthly")
+    assert is_rebalance_day(d("2026-12-01"), d("2026-11-30"), "monthly")
+    assert not is_rebalance_day(d("2026-11-23"), d("2026-11-23"), "daily")
+
+
+def test_config_validation():
+    s = Settings()
+    s.strategy.top_n = 2  # 50% each > 40% cap
+    with pytest.raises(ValueError):
+        validate(s)
+
+
+# ---------- risk ----------
+
+def test_cap_weights_moves_overflow_to_safe_asset():
+    w = cap_weights({"SPY": 0.6, "GLD": 0.4}, RiskConfig(max_position_pct=0.4), "BIL")
+    assert w == pytest.approx({"SPY": 0.4, "GLD": 0.4, "BIL": 0.2})
+
+
+def test_safe_asset_exempt_from_cap():
+    assert cap_weights({"BIL": 1.0}, RiskConfig(), "BIL") == {"BIL": 1.0}
+
+
+def test_plan_from_cash():
+    orders = plan_orders(target={"SPY": 1 / 3, "QQQ": 1 / 3, "GLD": 1 / 3}, positions={},
+                         equity=100_000, cash=100_000, risk=RiskConfig(), safe_asset="BIL")
+    assert {o.symbol for o in orders} == {"SPY", "QQQ", "GLD"}
+    assert all(o.side == "buy" for o in orders)
+    total = sum(o.notional for o in orders)
+    assert total <= 98_000 + 1  # 2% cash buffer respected
+
+
+def test_plan_sells_dropped_and_never_uses_margin():
+    orders = plan_orders(target={"GLD": 1 / 3, "BIL": 2 / 3}, positions={"SPY": 50_000, "QQQ": 50_000},
+                         equity=100_000, cash=0, risk=RiskConfig(), safe_asset="BIL")
+    sells = [o for o in orders if o.side == "sell"]
+    buys = [o for o in orders if o.side == "buy"]
+    assert {o.symbol for o in sells} == {"SPY", "QQQ"} and all(o.close_all for o in sells)
+    assert sum(o.notional for o in buys) <= 100_000 - 2_000 + 1
+
+
+def test_plan_skips_tiny_drift():
+    orders = plan_orders(target={"SPY": 0.4, "BIL": 0.6}, positions={"SPY": 39_500, "BIL": 58_500},
+                         equity=100_000, cash=2_000, risk=RiskConfig(), safe_asset="BIL")
+    assert orders == []
+
+
+def test_daily_loss_pauses_buys_only(tmp_path):
+    g = check_gates(equity=96_000, last_equity=100_000, peak_equity=100_000, risk=RiskConfig(),
+                    state_dir=tmp_path, market_open=True, data_age_days=1)
+    assert g.can_trade and not g.can_buy
+    orders = plan_orders(target={"GLD": 1 / 3, "BIL": 2 / 3}, positions={"SPY": 96_000}, equity=96_000,
+                         cash=0, risk=RiskConfig(), safe_asset="BIL", can_buy=g.can_buy)
+    assert [o.side for o in orders] == ["sell"]
+
+
+def test_drawdown_engages_kill_switch(tmp_path):
+    g = check_gates(equity=80_000, last_equity=81_000, peak_equity=100_000, risk=RiskConfig(),
+                    state_dir=tmp_path, market_open=True, data_age_days=1)
+    assert not g.can_trade and kill_file(tmp_path).exists()
+    g2 = check_gates(equity=99_000, last_equity=99_000, peak_equity=100_000, risk=RiskConfig(),
+                     state_dir=tmp_path, market_open=True, data_age_days=1)
+    assert not g2.can_trade  # stays off until manual resume
+
+
+def test_stale_data_and_closed_market_block(tmp_path):
+    kw = dict(equity=1, last_equity=1, peak_equity=1, risk=RiskConfig(), state_dir=tmp_path)
+    assert not check_gates(market_open=False, data_age_days=1, **kw).can_trade
+    assert not check_gates(market_open=True, data_age_days=9, **kw).can_trade
+
+
+def test_too_many_orders_raises():
+    with pytest.raises(RuntimeError):
+        plan_orders(target={}, positions={f"S{i}": 1000 for i in range(30)}, equity=30_000, cash=0,
+                    risk=RiskConfig(), safe_asset="BIL")
+
+
+# ---------- engine with a fake broker ----------
+
+class FakeBroker:
+    def __init__(self, closes, equity=100_000, positions=None, cash=None, market_open=True, status="AccountStatus.ACTIVE"):
+        self.closes, self.submitted, self.canceled = closes, [], 0
+        self.snap = AccountSnapshot(equity, equity, equity if cash is None else cash, positions or {},
+                                    market_open, status)
+
+    def snapshot(self):
+        return self.snap
+
+    def daily_closes(self, symbols, days, end=None):
+        return self.closes[symbols]
+
+    def cancel_open_orders(self):
+        self.canceled += 1
+
+    def submit(self, o):
+        self.submitted.append(o)
+        return f"id-{len(self.submitted)}"
+
+
+def test_engine_first_run_buys_targets(tmp_path):
+    closes = synthetic_closes(trends={"QQQ": 0.002, "GLD": 0.0015, "SPY": 0.001})
+    b = FakeBroker(closes)
+    res = run_once(settings(tmp_path), b, Journal(tmp_path), today=pd.Timestamp("2026-11-27"))
+    assert res.traded and res.rebalanced
+    assert {o.symbol for o in b.submitted} == {"QQQ", "GLD", "SPY"}
+
+
+def test_engine_second_run_same_week_holds(tmp_path):
+    closes = synthetic_closes(trends={"QQQ": 0.002, "GLD": 0.0015, "SPY": 0.001})
+    j = Journal(tmp_path)
+    run_once(settings(tmp_path), FakeBroker(closes), j, today=pd.Timestamp("2026-11-24"))
+    b = FakeBroker(closes)
+    res = run_once(settings(tmp_path), b, j, today=pd.Timestamp("2026-11-26"))
+    assert not res.rebalanced and b.submitted == []
+
+
+def test_engine_dry_run_submits_nothing(tmp_path):
+    s = settings(tmp_path)
+    s.dry_run = True
+    b = FakeBroker(synthetic_closes(trends={"QQQ": 0.002}))
+    res = run_once(s, b, Journal(tmp_path), today=pd.Timestamp("2026-11-27"))
+    assert res.orders and b.submitted == []
+
+
+def test_engine_respects_kill_switch(tmp_path):
+    kill_file(tmp_path).write_text("test")
+    b = FakeBroker(synthetic_closes())
+    res = run_once(settings(tmp_path), b, Journal(tmp_path), today=pd.Timestamp("2026-11-27"))
+    assert not res.traded and b.submitted == []
+
+
+def test_engine_inactive_account(tmp_path):
+    b = FakeBroker(synthetic_closes(), status="AccountStatus.INACTIVE")
+    res = run_once(settings(tmp_path), b, Journal(tmp_path), today=pd.Timestamp("2026-11-27"))
+    assert not res.traded and b.submitted == []
+
+
+def test_engine_ignores_todays_partial_bar(tmp_path):
+    closes = synthetic_closes(end="2026-11-27")
+    b = FakeBroker(closes)
+    res = run_once(settings(tmp_path), b, Journal(tmp_path), today=pd.Timestamp("2026-11-27"))
+    expected = target_weights(closes.iloc[:-1], StrategyConfig())
+    assert res.targets == pytest.approx(expected)
+
+
+# ---------- backtest ----------
+
+def test_backtest_runs_and_beats_cash_on_trending_data(tmp_path):
+    closes = synthetic_closes(days=1500, trends={"QQQ": 0.0008, "GLD": 0.0006, "SPY": 0.0005})
+    r = run_backtest(closes, settings(tmp_path))
+    assert r.stats["total_return"] > 0
+    assert -1 < r.stats["max_drawdown"] <= 0
+    assert (r.weights.sum(axis=1) <= 1 + 1e-9).all()
+
+
+def test_backtest_costs_reduce_returns(tmp_path):
+    closes = synthetic_closes(days=1200, seed=3)
+    cheap = run_backtest(closes, settings(tmp_path), cost_bps=0).stats["total_return"]
+    pricey = run_backtest(closes, settings(tmp_path), cost_bps=50).stats["total_return"]
+    assert pricey < cheap
+
+
+# ---------- config save + dashboard API ----------
+
+def test_save_config_validates_and_coerces(tmp_path):
+    from trader.config import load_settings, save_config, to_dict
+    cfg = tmp_path / "config.yaml"
+    s = load_settings(cfg)
+    raw = to_dict(s)
+    raw["strategy"]["lookbacks"] = "21, 63"
+    raw["strategy"]["universe"] = "spy qqq gld tlt"
+    raw["risk"]["drawdown_halt_pct"] = "0.2"
+    saved = save_config(raw, cfg)
+    assert saved.strategy.lookbacks == [21, 63] and saved.strategy.universe == ["SPY", "QQQ", "GLD", "TLT"]
+    assert load_settings(cfg).risk.drawdown_halt_pct == 0.2
+    raw["strategy"]["top_n"] = 2
+    with pytest.raises(ValueError):
+        save_config(raw, cfg)
+    assert load_settings(cfg).strategy.top_n == 3  # bad save left the file untouched
+
+
+def _client(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from trader.dashboard.app import create_app
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "pw")
+    monkeypatch.setenv("TRADER_STATE_DIR", str(tmp_path / "state"))
+    cfg = tmp_path / "config.yaml"
+
+    class DashFake(FakeBroker):
+        def account(self):
+            return {"equity": 100_000, "last_equity": 100_000, "cash": 100_000, "buying_power": 100_000,
+                    "status": "ACTIVE", "account_number": "PA1"}
+        def clock(self):
+            return {"is_open": False, "next_open": "2026-12-01T09:30:00-05:00",
+                    "next_close": "2026-12-01T16:00:00-05:00", "timestamp": "2026-11-27T16:00:00-05:00"}
+        def positions_detail(self):
+            return []
+        def recent_orders(self, limit=50):
+            return []
+        def portfolio_history(self, period="1M", timeframe="1D"):
+            return [(1, 100_000.0), (2, 100_100.0)]
+
+    closes = synthetic_closes(days=1200, end=pd.Timestamp.now().normalize() - pd.offsets.BDay(1))
+    return TestClient(create_app(str(cfg), broker=DashFake(closes))), cfg
+
+
+def test_dashboard_requires_auth_and_csrf(tmp_path, monkeypatch):
+    c, _ = _client(tmp_path, monkeypatch)
+    assert c.get("/api/state").status_code == 401
+    assert c.get("/api/state", auth=("matt", "wrong")).status_code == 401
+    assert c.post("/api/kill", json={}, auth=("matt", "pw")).status_code == 403  # no X-Dash header
+
+
+def test_dashboard_endpoints(tmp_path, monkeypatch):
+    c, cfg = _client(tmp_path, monkeypatch)
+    a, h = ("matt", "pw"), {"X-Dash": "1"}
+    st = c.get("/api/state", auth=a).json()
+    assert st["account"]["equity"] == 100_000 and len(st["signals"]) == 10 and st["kill"] is None
+    assert c.get("/api/equity?period=1M", auth=a).json()["points"]
+    assert c.get("/api/activity", auth=a).status_code == 200
+    pv = c.post("/api/preview", json={}, auth=a, headers=h).json()
+    assert pv["orders"] and all(o["side"] == "buy" for o in pv["orders"])
+    bt = c.post("/api/backtest", json={"start": "2023-06-01"}, auth=a, headers=h).json()
+    assert bt["stats"]["start"] >= "2023-06-01"
+    conf = c.get("/api/config", auth=a).json()
+    conf["strategy"]["rebalance"] = "monthly"
+    r = c.post("/api/config", json=conf, auth=a, headers=h).json()
+    assert r["changes"] == ["strategy.rebalance: weekly → monthly"] and "monthly" in cfg.read_text()
+    conf["strategy"]["top_n"] = 2
+    assert c.post("/api/config", json=conf, auth=a, headers=h).status_code == 400
+    assert c.post("/api/kill", json={}, auth=a, headers=h).status_code == 200
+    assert c.get("/api/state", auth=a).json()["kill"]
+    assert c.post("/api/resume", json={}, auth=a, headers=h).status_code == 200
+    assert c.get("/api/state", auth=a).json()["kill"] is None
+    kinds = [run["kind"] for run in c.get("/api/activity", auth=a).json()["runs"]]
+    assert kinds.count("control") == 2 and "config" in kinds
+
+
+# ---------- crossover filter + walk-forward ----------
+
+def test_sma_cross_filter_differs_from_price_filter():
+    from trader.strategy import trend_ok
+    # Sharp recent drop: price falls below the 200d average, but the 50d average is still above it.
+    closes = synthetic_closes(days=600, trends={"GLD": 0.002})
+    closes.loc[closes.index[-10:], "GLD"] *= np.linspace(0.97, 0.70, 10)
+    px = closes[UNIVERSE]
+    price = trend_ok(px, StrategyConfig(trend_filter="price_sma")).iloc[-1]["GLD"]
+    cross = trend_ok(px, StrategyConfig(trend_filter="sma_cross")).iloc[-1]["GLD"]
+    assert not price and cross
+
+
+def test_sma_cross_validation():
+    s = Settings()
+    s.strategy.trend_filter = "sma_cross"
+    s.strategy.fast_sma_window = 200  # not shorter than sma_window
+    with pytest.raises(ValueError):
+        validate(s)
+
+
+def test_walk_forward_runs_and_is_out_of_sample(tmp_path):
+    from trader.walkforward import format_report, walk_forward
+    closes = synthetic_closes(days=2000, seed=5, trends={"QQQ": 0.0006, "GLD": 0.0004})
+    r = walk_forward(closes, settings(tmp_path), train_years=2, test_years=1)
+    assert r.grid_size == 32 and len(r.folds) >= 3
+    first_test = r.oos_equity.index[0]
+    assert first_test >= closes.index[0] + pd.DateOffset(years=2)   # never tests on training data
+    for f in r.folds:  # each test window starts after its training window ends
+        assert f["train"].split(" → ")[1] < f["test"].split(" → ")[0]
+    assert "Out-of-sample" in format_report(r)
+
+
+def test_dashboard_walkforward_endpoint(tmp_path, monkeypatch):
+    c, _ = _client(tmp_path, monkeypatch)
+    r = c.post("/api/walkforward", json={"start": "2023-01-01", "test_years": 1},
+               auth=("matt", "pw"), headers={"X-Dash": "1"})
+    assert r.status_code in (200, 400)  # 400 = not enough history for the requested window
+    r = c.post("/api/walkforward", json={"start": "2022-06-01", "train_years": 1},
+               auth=("matt", "pw"), headers={"X-Dash": "1"}).json()
+    assert r["folds"] and r["verdict"] and set(r["series"]) == {"out_of_sample", "hindsight", "current", "benchmark"}
+
+
+# ---------- risk sizing, T-bill hurdle, experiments ----------
+
+def test_inverse_vol_gives_calm_assets_more():
+    from trader.strategy import weights_from_scores
+    cfg = StrategyConfig(weighting="inverse_vol", top_n=3)
+    row = pd.Series({"SPY": 0.1, "TLT": 0.08, "GLD": 0.05, "QQQ": np.nan})
+    vols = pd.Series({"SPY": 0.20, "TLT": 0.10, "GLD": 0.15})
+    w = weights_from_scores(row, cfg, vols)
+    assert w["TLT"] > w["GLD"] > w["SPY"] and sum(w.values()) == pytest.approx(1.0)
+    # with only 2 picks, 1/3 still goes to the safe asset
+    w2 = weights_from_scores(pd.Series({"SPY": 0.1, "TLT": 0.08}), cfg, vols)
+    assert w2["BIL"] == pytest.approx(1 / 3) and w2["TLT"] > w2["SPY"]
+
+
+def test_inverse_vol_respects_position_cap(tmp_path):
+    from trader.risk import cap_weights
+    from trader.strategy import weights_from_scores
+    cfg = StrategyConfig(weighting="inverse_vol")
+    w = weights_from_scores(pd.Series({"IEF": 0.03, "SPY": 0.1, "QQQ": 0.12}), cfg,
+                            pd.Series({"IEF": 0.05, "SPY": 0.2, "QQQ": 0.3}))
+    capped = cap_weights(w, RiskConfig(), "BIL")
+    assert max(v for k, v in capped.items() if k != "BIL") <= 0.40 + 1e-9 and capped["BIL"] > 0
+
+
+def test_tbill_hurdle_filters_weak_positive_scores():
+    t = {s: -0.001 for s in UNIVERSE}
+    t["GLD"] = 0.0004          # small positive trend
+    closes = synthetic_closes(trends=t, seed=2)
+    closes["BIL"] = 100 * np.exp(np.cumsum(np.full(len(closes), 0.0012)))  # T-bills "yielding" more than GLD's trend
+    zero = target_weights(closes, StrategyConfig(abs_momentum="zero"))
+    tb = target_weights(closes, StrategyConfig(abs_momentum="safe_asset"))
+    assert "GLD" in zero and tb == {"BIL": 1.0}
+
+
+def test_backtest_with_new_options(tmp_path):
+    s = settings(tmp_path)
+    s.strategy.weighting, s.strategy.abs_momentum = "inverse_vol", "safe_asset"
+    r = run_backtest(synthetic_closes(days=1200, seed=9), s)
+    assert -1 < r.stats["max_drawdown"] <= 0 and (r.weights.sum(axis=1) <= 1 + 1e-9).all()
+
+
+def test_experiment_log_via_dashboard(tmp_path, monkeypatch):
+    c, _ = _client(tmp_path, monkeypatch)
+    a, h = ("matt", "pw"), {"X-Dash": "1"}
+    bt = c.post("/api/backtest", json={"start": "2023-06-01", "config": None}, auth=a, headers=h).json()
+    exps = c.get("/api/experiments", auth=a).json()["experiments"]
+    assert exps[0]["id"] == bt["experiment_id"] and exps[0]["kind"] == "backtest"
+    assert exps[0]["config"]["strategy"]["top_n"] == 3 and "top 3" in exps[0]["label"]
+    assert c.post(f"/api/experiments/{bt['experiment_id']}/note", json={"note": "baseline"}, auth=a, headers=h).status_code == 200
+    assert c.get("/api/experiments", auth=a).json()["experiments"][0]["note"] == "baseline"
+    assert c.post(f"/api/experiments/{bt['experiment_id']}/delete", json={}, auth=a, headers=h).status_code == 200
+    assert c.get("/api/experiments", auth=a).json()["experiments"] == []
+    assert c.post("/api/experiments/999/delete", json={}, auth=a, headers=h).status_code == 404

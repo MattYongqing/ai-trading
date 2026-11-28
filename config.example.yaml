@@ -1,0 +1,26 @@
+# Paper trader settings. Secrets go in .env, not here.
+
+dry_run: false        # true = plan orders and alert, but never submit
+data_feed: sip        # sip (free for history older than 15 min) or iex
+
+strategy:
+  universe: [SPY, QQQ, IWM, EFA, EEM, VNQ, TLT, IEF, GLD, DBC]
+  safe_asset: BIL     # T-bill ETF used when fewer than top_n assets qualify
+  top_n: 3
+  lookbacks: [21, 63, 126]   # trading days: ~1, 3, 6 months
+  sma_window: 200
+  rebalance: weekly          # daily | weekly | monthly
+
+risk:
+  cash_buffer_pct: 0.02
+  max_position_pct: 0.40
+  min_trade_usd: 25
+  min_trade_pct: 0.01
+  daily_loss_halt_pct: 0.03   # pause buys after a 3% down day
+  drawdown_halt_pct: 0.15     # engage kill switch after a 15% drop from peak
+  max_orders_per_run: 20
+  max_data_age_days: 5
+
+schedule:
+  run_time: "15:45"           # ET, trading days
+  report_day: fri

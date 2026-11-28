@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper Trader</title>
+<style>
+:root{
+  --bg:#0b0e13;--panel:#12161d;--panel2:#171c25;--line:#232a36;--text:#e6e9ef;--muted:#8a93a6;--dim:#5d6678;
+  --up:#3fcf8e;--down:#f2626b;--warn:#f5b84a;--accent:#6aa6ff;--accent2:#a78bfa;
+  --mono:ui-monospace,"SF Mono","Cascadia Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.up{color:var(--up)}.down{color:var(--down)}.muted{color:var(--muted)}.warn{color:var(--warn)}
+header{position:sticky;top:0;z-index:5;background:rgba(11,14,19,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.bar{display:flex;align-items:center;gap:22px;padding:12px 22px;flex-wrap:wrap}
+.brand{font-weight:700;letter-spacing:.3px;display:flex;align-items:center;gap:8px}
+.brand .dot{width:9px;height:9px;border-radius:50%;background:var(--up);box-shadow:0 0 0 0 rgba(63,207,142,.6);animation:pulse 2s infinite}
+.brand .dot.off{background:var(--dim);animation:none}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(63,207,142,.55)}70%{box-shadow:0 0 0 8px rgba(63,207,142,0)}100%{box-shadow:0 0 0 0 rgba(63,207,142,0)}}
+.kpi{display:flex;flex-direction:column}
+.kpi .l{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted)}
+.kpi .v{font-size:18px;font-weight:600}
+.kpi.big .v{font-size:24px}
+.spacer{flex:1}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--panel)}
+.pill.ok{color:var(--up);border-color:rgba(63,207,142,.35)}.pill.bad{color:var(--down);border-color:rgba(242,98,107,.4)}.pill.warn{color:var(--warn);border-color:rgba(245,184,74,.4)}
+nav{display:flex;gap:4px;padding:0 18px}
+nav button{background:none;border:0;color:var(--muted);padding:10px 14px;font:inherit;font-weight:600;cursor:pointer;border-bottom:2px solid transparent}
+nav button.on{color:var(--text);border-bottom-color:var(--accent)}
+main{padding:20px 22px 60px;max-width:1500px;margin:0 auto}
+.grid{display:grid;gap:16px}
+.g2{grid-template-columns:2fr 1fr}.g3{grid-template-columns:repeat(3,1fr)}
+@media(max-width:1000px){.g2,.g3{grid-template-columns:1fr}}
+.card{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+.card h3{margin:0 0 12px;font-size:13px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted);display:flex;align-items:center;gap:10px}
+.card h3 .r{margin-left:auto;text-transform:none;letter-spacing:0}
+table{width:100%;border-collapse:collapse}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);font-weight:600;text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{padding:8px;text-align:right;border-bottom:1px solid #1a202a}
+th:first-child,td:first-child{text-align:left}
+td.l,th.l{text-align:left}
+tr:hover td{background:var(--panel2)}
+.sym{font-weight:700;font-family:var(--mono)}
+.bars{display:flex;flex-direction:column;gap:3px;min-width:110px}
+.barrow{height:6px;border-radius:3px;background:#1e2430;position:relative;overflow:hidden}
+.barrow i{position:absolute;left:0;top:0;bottom:0;border-radius:3px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{background:none;border:0;color:var(--muted);padding:4px 10px;font:600 12px/1 inherit;cursor:pointer}
+.seg button.on{background:var(--panel2);color:var(--text)}
+.btn{background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:7px 14px;border-radius:8px;font:600 13px inherit;cursor:pointer}
+.btn:hover{border-color:#36404f}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#08111f}
+.btn.danger{color:var(--down);border-color:rgba(242,98,107,.45)}
+.btn.danger.solid{background:var(--down);color:#1a0306;border-color:var(--down)}
+.btn:disabled{opacity:.5;cursor:default}
+.chart{width:100%;height:260px;position:relative}
+.chart svg{width:100%;height:100%;display:block}
+.tip{position:absolute;pointer-events:none;background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:12px;white-space:nowrap;display:none;z-index:2}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--muted)}
+.legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.timeline{display:flex;flex-direction:column}
+.ev{display:grid;grid-template-columns:150px 92px 1fr;gap:12px;padding:10px 4px;border-bottom:1px solid #1a202a}
+.ev .t{color:var(--muted);font-family:var(--mono);font-size:12px}
+.tag{display:inline-block;padding:1px 8px;border-radius:6px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px}
+.tag.live{background:rgba(106,166,255,.15);color:var(--accent)}.tag.dry{background:rgba(167,139,250,.15);color:var(--accent2)}
+.tag.config{background:rgba(245,184,74,.13);color:var(--warn)}.tag.control{background:rgba(242,98,107,.13);color:var(--down)}
+.tag.reb{background:rgba(63,207,142,.13);color:var(--up)}
+.ev ul{margin:4px 0 0;padding-left:18px;color:#c3c9d5}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.chip{font:600 11px var(--mono);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:1px 7px}
+.form{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+.f.wide{grid-column:span 2}@media(max-width:700px){.f.wide{grid-column:auto}}
+.f label{display:block;font-weight:600;font-size:13px;margin-bottom:4px}
+.f .h{font-size:12px;color:var(--muted);margin-top:4px}
+.f input,.f select{width:100%;background:#0d1117;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;font:14px var(--mono)}
+.f input:focus,.f select:focus{outline:none;border-color:var(--accent)}
+.f.changed input,.f.changed select{border-color:var(--warn)}
+.f .wrap{position:relative}.f .unit{position:absolute;right:10px;top:8px;color:var(--dim);font-family:var(--mono)}
+.toggle{display:flex;align-items:center;gap:10px;padding-top:6px}
+.toggle input{width:auto}
+.section-title{grid-column:1/-1;font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--accent);margin-top:10px;border-bottom:1px solid var(--line);padding-bottom:6px}
+.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:22px;padding-top:14px;border-top:1px solid var(--line)}
+.msg{font-size:13px}
+.banner{border-radius:10px;padding:10px 14px;margin-bottom:16px;font-weight:600;display:none}
+.banner.bad{background:rgba(242,98,107,.12);border:1px solid rgba(242,98,107,.4);color:#ffb3b8}
+.banner.warn{background:rgba(245,184,74,.1);border:1px solid rgba(245,184,74,.4);color:#ffd99a}
+.explain{color:#c3c9d5;font-size:13px;margin:0 0 12px}
+.stats td{font-family:var(--mono)}
+.empty{color:var(--dim);text-align:center;padding:24px}
+.hidden{display:none!important}
+@media(max-width:700px){header{position:static}.bar{gap:14px;padding:12px 14px}main{padding:14px 12px 40px}nav{overflow-x:auto;padding:0 8px}nav button{white-space:nowrap}#updated{display:none}.ev{grid-template-columns:1fr}table{min-width:560px}#guards table,.stats{min-width:0}}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:20px;max-width:420px}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand"><span class="dot" id="liveDot"></span>Paper Trader <span class="pill" id="modePill">PAPER</span></div>
+    <div class="kpi big"><span class="l">Equity</span><span class="v num" id="kEquity">—</span></div>
+    <div class="kpi"><span class="l">Today</span><span class="v num" id="kDay">—</span></div>
+    <div class="kpi"><span class="l">Unrealized P/L</span><span class="v num" id="kUpl">—</span></div>
+    <div class="kpi"><span class="l">Cash</span><span class="v num" id="kCash">—</span></div>
+    <div class="kpi"><span class="l">From peak</span><span class="v num" id="kDD">—</span></div>
+    <div class="spacer"></div>
+    <div class="kpi"><span class="l">Market</span><span class="v" id="kMarket">—</span></div>
+    <div class="kpi"><span class="l">Next bot run</span><span class="v num" id="kNext">—</span></div>
+    <div id="controls"></div>
+  </div>
+  <nav>
+    <button data-tab="overview" class="on">Overview</button>
+    <button data-tab="strategy">Strategy</button>
+    <button data-tab="activity">Bot activity</button>
+    <button data-tab="settings">Settings</button>
+    <button data-tab="experiments">Experiments</button>
+    <span class="spacer"></span>
+    <span class="muted" style="align-self:center;font-size:12px" id="updated"></span>
+  </nav>
+</header>
+
+<main>
+  <div class="banner bad" id="killBanner"></div>
+  <div class="banner warn" id="gateBanner"></div>
+  <div class="banner bad" id="errBanner"></div>
+
+  <!-- OVERVIEW -->
+  <section id="tab-overview">
+    <div class="grid g2">
+      <div class="card">
+        <h3>Account value <span class="r seg" id="periodSeg">
+          <button data-p="1D">1D</button><button data-p="1W">1W</button><button data-p="1M" class="on">1M</button>
+          <button data-p="3M">3M</button><button data-p="1A">1Y</button><button data-p="all">All</button></span></h3>
+        <div class="chart" id="eqChart"></div>
+      </div>
+      <div class="card">
+        <h3>Allocation</h3>
+        <div id="alloc"></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h3>Positions <span class="r muted" style="font-size:12px" id="posNote"></span></h3>
+      <table id="posTable"><thead><tr>
+        <th class="l">Symbol</th><th>Qty</th><th>Avg cost</th><th>Price</th><th>Today</th><th>Market value</th>
+        <th>Unrealized P/L</th><th class="l">Weight vs target</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <!-- STRATEGY -->
+  <section id="tab-strategy" class="hidden">
+    <div class="card">
+      <h3>Signal board <span class="r muted" style="font-size:12px" id="sigAsof"></span></h3>
+      <p class="explain" id="stratExplain"></p>
+      <table id="sigTable"><thead></thead><tbody></tbody></table>
+    </div>
+    <div class="grid g2" style="margin-top:16px">
+      <div class="card">
+        <h3>If the bot ran right now <span class="r"><button class="btn" id="previewNow">Preview orders</button></span></h3>
+        <div id="previewOut" class="muted">Shows the exact orders the bot would place with the saved settings. Nothing is submitted.</div>
+      </div>
+      <div class="card">
+        <h3>Risk guards</h3>
+        <div id="guards"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ACTIVITY -->
+  <section id="tab-activity" class="hidden">
+    <div class="grid g2">
+      <div class="card">
+        <h3>Decision log <span class="r muted" style="font-size:12px">every run, setting change and control action</span></h3>
+        <div class="timeline" id="timeline"></div>
+      </div>
+      <div class="card">
+        <h3>Broker orders <span class="r muted" style="font-size:12px">from Alpaca</span></h3>
+        <table id="ordTable"><thead><tr><th class="l">Time</th><th class="l">Order</th><th>Fill</th><th class="l">Status</th></tr></thead><tbody></tbody></table>
+      </div>
+    </div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <h3>Parameters <span class="r muted" style="font-size:12px">changes apply at the bot's next run; no restart needed</span></h3>
+      <div class="form" id="form"></div>
+      <div class="actions">
+        <button class="btn" id="btnPreview">Preview orders</button>
+        <button class="btn" id="btnBacktest">Backtest these settings</button>
+        <button class="btn" id="btnWF">Walk-forward test</button>
+        <label class="muted" style="font-size:12px">from <input id="btStart" type="date" value="2016-01-01" style="background:#0d1117;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:4px"></label>
+        <label class="muted" style="font-size:12px">cost <input id="btCost" type="number" value="5" step="1" min="0" style="width:56px;background:#0d1117;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:4px"> bps</label>
+        <span class="spacer"></span>
+        <span class="msg" id="formMsg"></span>
+        <button class="btn" id="btnReset">Discard changes</button>
+        <button class="btn primary" id="btnSave">Save settings</button>
+      </div>
+    </div>
+    <div class="grid g2" style="margin-top:16px">
+      <div class="card"><h3>Backtest <span class="r legend" id="btLegend"></span></h3><div class="chart" id="btChart"><div class="empty">Run a backtest to compare these settings with holding SPY.</div></div></div>
+      <div class="card"><h3>Results</h3><div id="btStats" class="muted">—</div><div id="setPreview" style="margin-top:14px"></div></div>
+    </div>
+    <div class="card" style="margin-top:16px" id="wfCard">
+      <h3>Walk-forward test <span class="r legend" id="wfLegend"></span></h3>
+      <p class="explain">Checks whether tuning really helps. It tries 32 sensible setting combinations. For each year, it picks the one that did best
+        over the <b>previous 3 years</b>, then records how that pick did in the year it <b>hadn't seen</b>. The stitched result is the
+        honest "out-of-sample" line. "Best in hindsight" is the single top setting chosen by looking at the whole period, which always looks better than it would have been in real time.</p>
+      <div id="wfOut" class="muted">Run it from the buttons above. It uses the dates and cost you set there.</div>
+    </div>
+  </section>
+  <!-- EXPERIMENTS -->
+  <section id="tab-experiments" class="hidden">
+    <div class="card">
+      <h3>Experiment log <span class="r muted" style="font-size:12px">every backtest and walk-forward run, with its exact settings</span></h3>
+      <p class="explain">Tick two rows to compare them. <b>Load</b> copies a run's settings into the Settings tab (not saved until you press Save).
+        Before changing the live settings, decide what result would convince you, and check that the walk-forward test supports it, not just the backtest.</p>
+      <table id="expTable"><thead><tr><th class="l"></th><th class="l">#</th><th class="l">When</th><th class="l">Type</th><th class="l">Settings</th>
+        <th class="l">Test</th><th>CAGR</th><th>Sharpe</th><th>Max DD</th><th>vs SPY</th><th class="l">Note</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="card hidden" id="cmpCard" style="margin-top:16px"><h3>Comparison</h3><div id="cmpOut"></div></div>
+  </section>
+</main>
+
+<dialog id="confirm"><div id="confirmBody"></div><div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">
+  <button class="btn" value="cancel" id="cNo">Cancel</button><button class="btn danger solid" id="cYes">Confirm</button></div></dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+const fmt$ = (v, d=2) => v==null ? "—" : (v<0?"-":"") + "$" + Math.abs(v).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
+const fmtP = (v, d=2, sign=true) => v==null ? "—" : (sign && v>0 ? "+" : "") + (v*100).toFixed(d) + "%";
+const cls = v => v>0 ? "up" : v<0 ? "down" : "muted";
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const tfmt = iso => { if(!iso) return "—"; const d = new Date(iso); return d.toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}); };
+
+async function api(path, body){
+  const opt = body===undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json","X-Dash":"1"}, body:JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.detail || j.error || r.statusText);
+  return j;
+}
+
+/* ---------------- tabs ---------------- */
+let tab = "overview";
+document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll("nav button[data-tab]").forEach(x => x.classList.toggle("on", x===b));
+  document.querySelectorAll("main > section").forEach(s => s.classList.toggle("hidden", s.id !== "tab-"+tab));
+  if(tab==="activity") loadActivity();
+  if(tab==="settings" && !cfgLoaded) loadConfig();
+  if(tab==="overview") loadEquity();
+  if(tab==="experiments") loadExperiments();
+});
+
+/* ---------------- line chart (SVG) ---------------- */
+function lineChart(el, series, {money=true, dateOnly=false}={}){
+  const pts = series.flatMap(s => s.points);
+  if(pts.length < 2){ el.innerHTML = '<div class="empty">Not enough history yet. This fills in as the bot runs.</div>'; return; }
+  const W = el.clientWidth || 800, H = el.clientHeight || 260, pr=14, pt=12, pb=26;
+  const xs = pts.map(p=>p[0]), ys = pts.map(p=>p[1]);
+  let x0=Math.min(...xs), x1=Math.max(...xs), y0=Math.min(...ys), y1=Math.max(...ys);
+  if(y0===y1){ y0-=1; y1+=1; } const pad=(y1-y0)*.08; y0-=pad; y1+=pad;
+  const pl = 18 + 7.2*("$"+Math.round(y1).toLocaleString()).length;
+  const X = x => pl + (x-x0)/(x1-x0||1)*(W-pl-pr), Y = y => pt + (1-(y-y0)/(y1-y0))*(H-pt-pb);
+  let g = "";
+  for(let i=0;i<=4;i++){ const v=y0+(y1-y0)*i/4, y=Y(v);
+    g += `<line x1="${pl}" x2="${W-pr}" y1="${y}" y2="${y}" stroke="#1d2430"/><text x="${pl-8}" y="${y+4}" fill="#5d6678" font-size="11" text-anchor="end" font-family="ui-monospace,monospace">${money? "$"+Math.round(v).toLocaleString() : v.toFixed(0)}</text>`; }
+  for(let i=0;i<=4;i++){ const x=x0+(x1-x0)*i/4, d=new Date(x);
+    const lab = (x1-x0) < 2*864e5 && !dateOnly ? d.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"}) : d.toLocaleDateString([], (x1-x0)>400*864e5?{month:"short",year:"2-digit"}:{month:"short",day:"numeric"});
+    g += `<text x="${X(x)}" y="${H-6}" fill="#5d6678" font-size="11" text-anchor="${i===0?"start":i===4?"end":"middle"}">${lab}</text>`; }
+  let paths = "";
+  series.forEach((s,i) => {
+    if(s.points.length<2) return;
+    const d = s.points.map((p,j)=>(j?"L":"M")+X(p[0]).toFixed(1)+","+Y(p[1]).toFixed(1)).join("");
+    if(i===0){ const area = d + `L${X(s.points.at(-1)[0])},${H-pb}L${X(s.points[0][0])},${H-pb}Z`;
+      paths += `<defs><linearGradient id="gf${el.id}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${s.color}" stop-opacity=".22"/><stop offset="1" stop-color="${s.color}" stop-opacity="0"/></linearGradient></defs><path d="${area}" fill="url(#gf${el.id})"/>`; }
+    paths += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${i?1.5:2}" ${i?'stroke-dasharray="4 3"':''}/>`;
+  });
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${g}${paths}<line id="cx${el.id}" y1="${pt}" y2="${H-pb}" stroke="#3a4352" class="hidden"/></svg><div class="tip"></div>`;
+  const svg = el.querySelector("svg"), tip = el.querySelector(".tip"), cx = el.querySelector(`#cx${el.id}`);
+  svg.onmousemove = e => {
+    const r = svg.getBoundingClientRect(), mx = (e.clientX-r.left)/r.width*W;
+    const t = x0 + (mx-pl)/(W-pl-pr)*(x1-x0);
+    let html = "", ref = null;
+    series.forEach(s => { if(!s.points.length) return;
+      const p = s.points.reduce((a,b)=>Math.abs(b[0]-t)<Math.abs(a[0]-t)?b:a); ref = ref||p;
+      html += `<div><span style="color:${s.color}">●</span> ${esc(s.name)} <b class="num">${money?fmt$(p[1],0):p[1].toFixed(2)}</b></div>`; });
+    if(!ref) return;
+    const d = new Date(ref[0]);
+    tip.innerHTML = `<div class="muted">${(x1-x0)<2*864e5 && !dateOnly ? d.toLocaleString() : d.toLocaleDateString()}</div>` + html;
+    cx.setAttribute("x1", X(ref[0])); cx.setAttribute("x2", X(ref[0])); cx.classList.remove("hidden");
+    tip.style.display="block"; const tx = (X(ref[0])/W)*r.width; tip.style.left = Math.min(tx+12, r.width-tip.offsetWidth-4)+"px"; tip.style.top="8px";
+  };
+  svg.onmouseleave = () => { tip.style.display="none"; cx.classList.add("hidden"); };
+}
+
+/* ---------------- state / overview ---------------- */
+let S = null, period = "1M";
+const COLORS = ["#6aa6ff","#3fcf8e","#a78bfa","#f5b84a","#f2626b","#4fd1c5","#f687b3","#9ae6b4","#fbd38d","#90cdf4","#cbd5e0"];
+
+async function loadState(){
+  try{
+    S = await api("/api/state");
+    $("#errBanner").style.display = "none";
+    renderHeader(); renderPositions(); renderAlloc(); renderSignals(); renderGuards();
+    $("#updated").textContent = "Updated " + new Date().toLocaleTimeString();
+  }catch(e){ $("#errBanner").textContent = "Couldn't load data: " + e.message; $("#errBanner").style.display="block"; }
+}
+
+function renderHeader(){
+  const a = S.account, day = a.equity - a.last_equity;
+  $("#kEquity").textContent = fmt$(a.equity);
+  $("#kDay").innerHTML = `<span class="${cls(day)}">${fmt$(day)} <small>${fmtP(a.last_equity? day/a.last_equity : 0)}</small></span>`;
+  $("#kUpl").innerHTML = `<span class="${cls(S.unrealized_pl)}">${fmt$(S.unrealized_pl)}</span>`;
+  $("#kCash").textContent = fmt$(a.cash, 0);
+  $("#kDD").innerHTML = `<span class="${S.drawdown < -0.0005 ? "down" : "muted"}">${fmtP(S.drawdown,1)}</span>`;
+  $("#kMarket").innerHTML = S.clock.is_open ? '<span class="pill ok">OPEN</span>' : '<span class="pill">CLOSED</span>';
+  $("#liveDot").classList.toggle("off", !S.clock.is_open);
+  $("#kNext").textContent = S.kill ? "halted" : tfmt(S.next_run);
+  $("#modePill").textContent = S.dry_run ? "PAPER · DRY RUN" : "PAPER";
+  $("#modePill").className = "pill " + (S.dry_run ? "warn" : "ok");
+  $("#controls").innerHTML = S.kill
+    ? `<button class="btn" id="bResume">Resume trading</button>`
+    : `<button class="btn danger" id="bKill">Kill switch</button>`;
+  if(S.kill){ $("#bResume").onclick = resume; } else { $("#bKill").onclick = kill; }
+  const kb = $("#killBanner"); kb.style.display = S.kill ? "block" : "none"; kb.textContent = S.kill ? "🛑 Trading halted. " + S.kill : "";
+  const reasons = (S.gates.reasons||[]).filter(r => !/Market is closed|Kill switch/.test(r));
+  const gb = $("#gateBanner"); gb.style.display = reasons.length ? "block" : "none"; gb.textContent = reasons.join(" ");
+}
+
+function renderPositions(){
+  const tb = $("#posTable tbody");
+  const rows = S.positions;
+  if(!rows.length){ tb.innerHTML = `<tr><td colspan="8" class="empty">No positions yet. The bot buys its first positions at its next run (${tfmt(S.next_run)}).</td></tr>`; return; }
+  tb.innerHTML = rows.map(p => {
+    const w = p.weight||0, t = p.target||0, drift = w - t*(1-0.02);
+    return `<tr>
+      <td><span class="sym">${esc(p.symbol)}</span></td>
+      <td class="num">${p.qty ? (+p.qty).toFixed(4) : "—"}</td>
+      <td class="num">${fmt$(p.avg_entry)}</td>
+      <td class="num">${fmt$(p.price)}</td>
+      <td class="num ${cls(p.change_today)}">${p.change_today==null?"—":fmtP(p.change_today)}</td>
+      <td class="num">${fmt$(p.market_value)}</td>
+      <td class="num ${cls(p.unrealized_pl)}">${fmt$(p.unrealized_pl)} <small>${p.qty?fmtP(p.unrealized_plpc):""}</small></td>
+      <td class="l"><div class="bars">
+        <div class="barrow" title="actual ${fmtP(w,1,false)}"><i style="width:${Math.min(w,1)*100}%;background:var(--accent)"></i></div>
+        <div class="barrow" title="target ${fmtP(t,1,false)}"><i style="width:${Math.min(t,1)*100}%;background:#3b4454"></i></div>
+        <span class="muted num" style="font-size:11px">${fmtP(w,1,false)} now · ${fmtP(t,1,false)} target ${Math.abs(drift)>0.01?`<span class="warn">(${fmtP(drift,1)})</span>`:""}</span>
+      </div></td></tr>`; }).join("");
+  $("#posNote").textContent = `Invested ${fmt$(S.invested,0)} · last rebalance ${S.last_rebalance || "never"}`;
+}
+
+function renderAlloc(){
+  const a = S.account, items = S.positions.filter(p=>p.market_value>0).map(p=>({k:p.symbol, v:p.market_value}));
+  if(a.cash > 0) items.push({k:"Cash", v:a.cash});
+  const total = items.reduce((s,i)=>s+i.v,0) || 1;
+  let acc = 0; const R=70, C=2*Math.PI*R;
+  const arcs = items.map((it,i)=>{ const frac=it.v/total, dash=`${frac*C} ${C}`, off=-acc*C; acc+=frac;
+    return `<circle r="${R}" cx="90" cy="90" fill="none" stroke="${it.k==="Cash"?"#3b4454":COLORS[i%COLORS.length]}" stroke-width="22" stroke-dasharray="${dash}" stroke-dashoffset="${off}" transform="rotate(-90 90 90)"/>`; }).join("");
+  $("#alloc").innerHTML = `<div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">
+    <svg width="180" height="180">${arcs}<text x="90" y="86" text-anchor="middle" fill="#8a93a6" font-size="11">INVESTED</text>
+    <text x="90" y="106" text-anchor="middle" fill="#e6e9ef" font-size="18" font-weight="600" font-family="ui-monospace,monospace">${fmtP(S.invested/(a.equity||1),0,false)}</text></svg>
+    <div style="flex:1;min-width:140px">${items.map((it,i)=>`<div style="display:flex;justify-content:space-between;padding:3px 0">
+      <span><span style="color:${it.k==="Cash"?"#5d6678":COLORS[i%COLORS.length]}">■</span> <b class="sym">${esc(it.k)}</b></span>
+      <span class="num muted">${fmtP(it.v/total,1,false)}</span></div>`).join("")}</div></div>`;
+}
+
+async function loadEquity(){
+  try{
+    const r = await api("/api/equity?period="+period);
+    lineChart($("#eqChart"), [{name:"Equity", color:"#6aa6ff", points:r.points}], {dateOnly: !["1D","1W"].includes(period)});
+  }catch(e){ $("#eqChart").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+}
+document.querySelectorAll("#periodSeg button").forEach(b => b.onclick = () => {
+  period = b.dataset.p; document.querySelectorAll("#periodSeg button").forEach(x=>x.classList.toggle("on",x===b)); loadEquity(); });
+
+/* ---------------- strategy ---------------- */
+function renderSignals(){
+  const st = S.strategy, lbs = st.lookbacks;
+  $("#sigAsof").textContent = "Based on closes through " + S.signal_asof;
+  $("#stratExplain").innerHTML = `Each <b>${st.rebalance}</b> rebalance, the bot scores every ETF by its average return over the last
+    <b>${lbs.join(", ")}</b> trading days, drops anything ${st.abs_momentum==="safe_asset" ? "whose score doesn't beat T-bills, or " : ""}${st.trend_filter==="sma_cross" ? `whose <b>${st.fast_sma_window}-day average is below its ${st.sma_window}-day average</b>` : `below its <b>${st.sma_window}-day average</b>`} or with a negative score,
+    and holds the top <b>${st.top_n}</b> ${st.weighting==="inverse_vol" ? `sized by risk (calmer ETFs get more money, measured over ${st.vol_window} days)` : "at equal weight"}. Empty slots go to <b>${esc(st.safe_asset)}</b> (T-bills).`;
+  $("#sigTable thead").innerHTML = `<tr><th class="l">#</th><th class="l">Symbol</th><th>Price</th>${lbs.map(l=>`<th>${l}d</th>`).join("")}
+    <th>Score</th><th>Volatility</th><th>${st.trend_filter==="sma_cross" ? `${st.fast_sma_window}d vs ${st.sma_window}d` : `vs ${st.sma_window}d avg`}</th><th>Target</th><th class="l">Decision</th></tr>`;
+  $("#sigTable tbody").innerHTML = S.signals.map(r => `<tr style="${r.target>0?"background:rgba(106,166,255,.06)":""}">
+    <td class="l muted num">${r.rank ?? "—"}</td><td class="l"><span class="sym">${esc(r.symbol)}</span></td>
+    <td class="num">${fmt$(r.price)}</td>
+    ${lbs.map(l=>`<td class="num ${cls(r["r"+l])}">${fmtP(r["r"+l],1)}</td>`).join("")}
+    <td class="num ${cls(r.score)}"><b>${fmtP(r.score,1)}</b></td>
+    <td class="num muted">${r.vol==null?"—":fmtP(r.vol,0,false)}</td>
+    <td class="num ${r.above_sma?"up":"down"}">${r.above_sma?"▲":"▼"} ${fmtP(r.pct_vs_sma,1)}</td>
+    <td class="num">${r.target? fmtP(r.target,0,false) : "—"}</td>
+    <td class="l ${r.target>0?"up":"muted"}">${esc(r.why)}</td></tr>`).join("");
+  const safe = Object.entries(S.last_run?.targets||{}).find(([k])=>k===st.safe_asset);
+  if(safe) $("#sigTable tbody").insertAdjacentHTML("beforeend", `<tr><td class="l muted">—</td><td class="l"><span class="sym">${esc(st.safe_asset)}</span></td><td colspan="${lbs.length+4}" class="muted">safe asset (fills empty slots)</td><td class="num">${fmtP(safe[1],0,false)}</td><td class="l muted">from last run</td></tr>`);
+}
+
+function renderGuards(){
+  const c = S.strategy, g = S.gates;
+  api("/api/config").then(cfg => {
+    const r = cfg.risk;
+    const rows = [
+      ["Trading allowed", g.can_trade ? '<span class="up">yes</span>' : '<span class="down">no</span>'],
+      ["Buys allowed", g.can_buy ? '<span class="up">yes</span>' : '<span class="down">no</span>'],
+      ["Drawdown halt", `${fmtP(-r.drawdown_halt_pct,0)} from peak · now <span class="${S.drawdown<0?"down":"muted"}">${fmtP(S.drawdown,1)}</span>`],
+      ["Daily loss pause", fmtP(-r.daily_loss_halt_pct,0)],
+      ["Max per position", fmtP(r.max_position_pct,0,false)],
+      ["Cash buffer", fmtP(r.cash_buffer_pct,0,false)],
+      ["Peak equity", fmt$(S.peak_equity)],
+      ["Kill switch", S.kill ? '<span class="down">ON</span>' : '<span class="up">off</span>'],
+    ];
+    $("#guards").innerHTML = `<table>${rows.map(([k,v])=>`<tr><td class="l muted">${k}</td><td class="num">${v}</td></tr>`).join("")}</table>
+      ${g.reasons.length?`<div class="muted" style="margin-top:8px;font-size:12px">${g.reasons.map(esc).join("<br>")}</div>`:""}`;
+  });
+}
+
+function renderPreview(el, r){
+  const targets = Object.entries(r.targets).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<span class="chip">${esc(k)} ${fmtP(v,0,false)}</span>`).join("");
+  const orders = r.orders.length ? `<table style="margin-top:10px"><thead><tr><th class="l">Side</th><th class="l">Symbol</th><th>Amount</th></tr></thead><tbody>${
+      r.orders.map(o=>`<tr><td class="l ${o.side==="buy"?"up":"down"}"><b>${o.side.toUpperCase()}</b></td><td class="l sym">${esc(o.symbol)}</td><td class="num">${o.close_all?"entire position":fmt$(o.notional)}</td></tr>`).join("")}</tbody></table>`
+    : '<div class="muted" style="margin-top:10px">No orders: the portfolio is already on target (or changes are below the churn filter).</div>';
+  el.innerHTML = `<div class="muted" style="font-size:12px">Target weights</div><div class="chips">${targets}</div>${orders}
+    ${r.gates.length?`<div class="warn" style="margin-top:8px;font-size:12px">${r.gates.map(esc).join("<br>")}</div>`:""}
+    <div class="muted" style="margin-top:8px;font-size:12px">Preview only; nothing was submitted. The bot only places orders at its scheduled run on a rebalance day.</div>`;
+}
+$("#previewNow").onclick = async () => { const el=$("#previewOut"); el.textContent="Working…";
+  try{ renderPreview(el, await api("/api/preview", {})); }catch(e){ el.innerHTML=`<span class="down">${esc(e.message)}</span>`; } };
+
+/* ---------------- activity ---------------- */
+async function loadActivity(){
+  try{
+    const r = await api("/api/activity");
+    $("#timeline").innerHTML = r.runs.length ? r.runs.map(run => {
+      const orders = r.journal_orders.filter(o=>o.run_id===run.id);
+      const targets = Object.entries(run.targets||{}).sort((a,b)=>b[1]-a[1]);
+      return `<div class="ev"><div class="t">${tfmt(run.ts)}</div>
+        <div><span class="tag ${run.kind}">${run.kind}</span>${run.rebalanced?' <span class="tag reb">rebal</span>':""}</div>
+        <div><span class="muted num" style="font-size:12px">equity ${fmt$(run.equity)}</span>
+          ${targets.length?`<div class="chips">${targets.map(([k,v])=>`<span class="chip">${esc(k)} ${fmtP(v,0,false)}</span>`).join("")}</div>`:""}
+          ${orders.length?`<ul>${orders.map(o=>`<li><b class="${o.side==="buy"?"up":"down"}">${o.side.toUpperCase()}</b> ${esc(o.symbol)} ${o.close_all?"all":fmt$(o.notional)} <span class="muted">[${esc(o.status)}]</span></li>`).join("")}</ul>`:""}
+          ${run.notes.length?`<ul>${run.notes.map(n=>`<li>${esc(n)}</li>`).join("")}</ul>`:""}
+        </div></div>`; }).join("") : '<div class="empty">No runs yet. The first entry appears after the bot\'s first scheduled run.</div>';
+    $("#ordTable tbody").innerHTML = r.broker_orders.length ? r.broker_orders.map(o=>`<tr>
+      <td class="l muted num" style="font-size:12px">${tfmt(o.submitted_at)}</td>
+      <td class="l"><b class="${o.side==="buy"?"up":"down"}">${o.side.toUpperCase()}</b> <span class="sym">${esc(o.symbol)}</span> <span class="muted">${o.notional?fmt$(o.notional):(o.qty?(+o.qty).toFixed(3)+" sh":"")}</span></td>
+      <td class="num">${o.filled_qty? (+o.filled_qty).toFixed(3)+" @ "+fmt$(o.filled_avg_price) : "—"}</td>
+      <td class="l"><span class="pill ${o.status==="filled"?"ok":/cancel|reject|expired/.test(o.status)?"bad":"warn"}">${esc(o.status)}</span></td></tr>`).join("")
+      : '<tr><td colspan="4" class="empty">No orders yet.</td></tr>';
+  }catch(e){ $("#timeline").innerHTML = `<div class="empty down">${esc(e.message)}</div>`; }
+}
+
+/* ---------------- settings ---------------- */
+const FIELDS = [
+  {sec:"General"},
+  {k:"dry_run", label:"Dry run", type:"bool", help:"Plan orders and alert, but never submit them."},
+  {k:"data_feed", label:"Data feed", type:"select", opts:["sip","iex"], help:"SIP = full market data (free for history). IEX = single exchange."},
+  {sec:"Strategy"},
+  {k:"strategy.universe", label:"Universe", type:"list", help:"ETFs the bot may hold, separated by spaces or commas."},
+  {k:"strategy.safe_asset", label:"Safe asset", type:"text", help:"Where unused slots go when not enough ETFs qualify."},
+  {k:"strategy.top_n", label:"Positions to hold", type:"int", min:1, max:10, help:"Top N ETFs held at equal weight."},
+  {k:"strategy.lookbacks", label:"Momentum lookbacks (days)", type:"list", numeric:true, help:"Score = average return over these windows. 21 ≈ 1 month."},
+  {k:"strategy.trend_filter", label:"Trend filter type", type:"select", opts:["price_sma","sma_cross"], help:"price_sma: price above its long average. sma_cross: short average above long average (50/200 'golden cross')."},
+  {k:"strategy.sma_window", label:"Long average (days)", type:"int", min:20, max:400, help:"The slow moving average used by either trend filter."},
+  {k:"strategy.fast_sma_window", label:"Short average (days)", type:"int", min:2, max:399, help:"Only used by sma_cross. Must be shorter than the long average."},
+  {k:"strategy.abs_momentum", label:"Minimum score", type:"select", opts:["zero","safe_asset"], help:"zero: score must be positive. safe_asset: score must beat T-bills (Antonacci's original rule)."},
+  {k:"strategy.weighting", label:"Position sizing", type:"select", opts:["equal","inverse_vol"], help:"equal: same dollars in each pick. inverse_vol: calmer ETFs get more money, so each carries similar risk."},
+  {k:"strategy.vol_window", label:"Volatility window (days)", type:"int", min:10, max:260, help:"Only used by inverse_vol. 63 ≈ 3 months of daily moves."},
+  {k:"strategy.rebalance", label:"Rebalance", type:"select", opts:["daily","weekly","monthly"], help:"How often targets are re-checked. Monthly trades least."},
+  {sec:"Risk"},
+  {k:"risk.max_position_pct", label:"Max per position", type:"pct", help:"Overflow goes to the safe asset. Must be ≥ 1 / positions to hold."},
+  {k:"risk.cash_buffer_pct", label:"Cash buffer", type:"pct", help:"Share of equity always kept in cash."},
+  {k:"risk.daily_loss_halt_pct", label:"Daily loss pause", type:"pct", help:"Pause buys if equity is down this much since yesterday."},
+  {k:"risk.drawdown_halt_pct", label:"Drawdown kill switch", type:"pct", help:"Halt all trading after this drop from peak. Needs manual resume."},
+  {k:"risk.min_trade_usd", label:"Min trade ($)", type:"num", help:"Skip orders smaller than this."},
+  {k:"risk.min_trade_pct", label:"Min trade (% of equity)", type:"pct", help:"Churn filter: skip small rebalancing adjustments."},
+  {k:"risk.max_orders_per_run", label:"Max orders per run", type:"int", min:1, max:100, help:"Abort the run if it plans more orders than this."},
+  {k:"risk.max_data_age_days", label:"Max data age (days)", type:"int", min:1, max:30, help:"Refuse to trade if the latest price is older than this."},
+  {sec:"Schedule"},
+  {k:"schedule.run_time", label:"Run time (ET)", type:"time", help:"Daily run on trading days, during market hours."},
+  {k:"schedule.report_day", label:"Weekly report day", type:"select", opts:["mon","tue","wed","thu","fri"], help:"Telegram summary after that day's run."},
+];
+let cfg = null, cfgLoaded = false;
+const getK = (o,k) => k.split(".").reduce((a,p)=>a?.[p], o);
+function setK(o,k,v){ const ps=k.split("."); let a=o; ps.slice(0,-1).forEach(p=>a=a[p]=a[p]||{}); a[ps.at(-1)]=v; }
+
+async function loadConfig(){ cfg = await api("/api/config"); cfgLoaded = true; renderForm(); }
+function renderForm(){
+  $("#form").innerHTML = FIELDS.map(f => {
+    if(f.sec) return `<div class="section-title">${f.sec}</div>`;
+    const v = getK(cfg, f.k), id = "f_"+f.k.replace(".","_");
+    let input;
+    if(f.type==="bool") input = `<div class="toggle"><input type="checkbox" id="${id}" ${v?"checked":""}><span class="muted">${v?"on":"off"}</span></div>`;
+    else if(f.type==="select") input = `<select id="${id}">${f.opts.map(o=>`<option ${o===v?"selected":""}>${o}</option>`).join("")}</select>`;
+    else if(f.type==="list") input = `<input id="${id}" value="${esc(v.join(" "))}">`;
+    else if(f.type==="pct") input = `<div class="wrap"><input id="${id}" type="number" step="0.5" min="0" max="100" value="${+(v*100).toFixed(2)}"><span class="unit">%</span></div>`;
+    else if(f.type==="time") input = `<input id="${id}" type="time" min="09:30" max="15:59" value="${esc(v)}">`;
+    else input = `<input id="${id}" type="${f.type==="text"?"text":"number"}" ${f.min!=null?`min="${f.min}"`:""} ${f.max!=null?`max="${f.max}"`:""} step="${f.type==="int"?1:"any"}" value="${esc(v)}">`;
+    return `<div class="f${f.k==="strategy.universe"?" wide":""}" data-k="${f.k}"><label for="${id}">${f.label}</label>${input}<div class="h">${f.help}</div></div>`;
+  }).join("");
+  $("#form").querySelectorAll("input,select").forEach(el => el.addEventListener("input", markChanged));
+  markChanged();
+}
+function readForm(){
+  const out = JSON.parse(JSON.stringify(cfg));
+  FIELDS.filter(f=>f.k).forEach(f => {
+    const el = $("#f_"+f.k.replace(".","_")); let v;
+    if(f.type==="bool") v = el.checked;
+    else if(f.type==="list") { v = el.value.split(/[\s,]+/).filter(Boolean); v = f.numeric ? v.map(Number) : v.map(x=>x.toUpperCase()); }
+    else if(f.type==="pct") v = (+el.value)/100;
+    else if(f.type==="int") v = parseInt(el.value,10);
+    else if(f.type==="num") v = +el.value;
+    else v = el.value;
+    setK(out, f.k, v);
+  });
+  return out;
+}
+function markChanged(){
+  if(!cfg) return; const now = readForm(); let n=0;
+  FIELDS.filter(f=>f.k).forEach(f => { const ch = JSON.stringify(getK(now,f.k)) !== JSON.stringify(getK(cfg,f.k));
+    document.querySelector(`.f[data-k="${f.k}"]`).classList.toggle("changed", ch); if(ch) n++; });
+  document.querySelectorAll(".toggle span").forEach(s => s.textContent = s.previousElementSibling.checked ? "on" : "off");
+  $("#formMsg").innerHTML = n ? `<span class="warn">${n} unsaved change${n>1?"s":""}</span>` : '<span class="muted">No unsaved changes</span>';
+  $("#btnSave").disabled = !n;
+}
+$("#btnReset").onclick = renderForm;
+$("#btnSave").onclick = async () => {
+  try{ const r = await api("/api/config", readForm()); cfg = r.config; renderForm();
+    $("#formMsg").innerHTML = `<span class="up">Saved. ${r.changes.length} change${r.changes.length===1?"":"s"} apply at the next run.</span>`; loadState(); }
+  catch(e){ $("#formMsg").innerHTML = `<span class="down">${esc(e.message)}</span>`; }
+};
+$("#btnPreview").onclick = async () => { const el=$("#setPreview"); el.textContent="Working…";
+  try{ renderPreview(el, await api("/api/preview", {config: readForm()})); }catch(e){ el.innerHTML=`<span class="down">${esc(e.message)}</span>`; } };
+$("#btnBacktest").onclick = async () => {
+  const btn=$("#btnBacktest"); btn.disabled=true; btn.textContent="Backtesting…"; $("#btStats").textContent="Downloading history and simulating (first run can take ~20s)…";
+  try{
+    const r = await api("/api/backtest", {config: readForm(), start: $("#btStart").value, cost_bps: +$("#btCost").value});
+    lineChart($("#btChart"), [{name:"Strategy", color:"#6aa6ff", points:r.series.strategy},{name:"SPY hold", color:"#8a93a6", points:r.series.benchmark}], {dateOnly:true});
+    $("#btLegend").innerHTML = '<span><i style="background:#6aa6ff"></i>Strategy</span><span><i style="background:#8a93a6"></i>SPY hold</span>';
+    const rows = [["Total return","total_return",v=>fmtP(v,1)],["CAGR","cagr",v=>fmtP(v,1)],["Volatility","volatility",v=>fmtP(v,1,false)],
+      ["Sharpe","sharpe",v=>v.toFixed(2)],["Max drawdown","max_drawdown",v=>fmtP(v,1)],["Worst day","worst_day",v=>fmtP(v,1)]];
+    $("#btStats").innerHTML = `<div class="muted" style="font-size:12px;margin-bottom:6px">${r.stats.start} → ${r.stats.end}</div>
+      <table class="stats"><thead><tr><th class="l"></th><th>Strategy</th><th>SPY</th></tr></thead><tbody>${rows.map(([l,k,f])=>
+      `<tr><td class="l muted">${l}</td><td class="${k==="sharpe"||k==="volatility"?"":cls(r.stats[k])}">${f(r.stats[k])}</td><td class="muted">${f(r.bench_stats[k])}</td></tr>`).join("")}
+      <tr><td class="l muted">Turnover / yr</td><td>${r.stats.annual_turnover.toFixed(1)}x</td><td class="muted">—</td></tr></tbody></table>
+      <div class="muted" style="font-size:12px;margin-top:8px">Most held: ${Object.entries(r.held).slice(0,6).map(([k,v])=>`${esc(k)} ${fmtP(v,0,false)}`).join(", ")}</div>
+      <div class="muted" style="font-size:12px;margin-top:6px">Tuning until the backtest looks great usually just fits the past. Change a few things for a reason.</div>
+      <div class="muted" style="font-size:12px;margin-top:6px">Saved as experiment #${r.experiment_id}.</div>`;
+  }catch(e){ $("#btStats").innerHTML = `<span class="down">${esc(e.message)}</span>`; }
+  btn.disabled=false; btn.textContent="Backtest these settings";
+};
+
+$("#btnWF").onclick = async () => {
+  const btn=$("#btnWF"); btn.disabled=true; btn.textContent="Testing…"; $("#wfOut").textContent="Running 32 backtests and testing each year out-of-sample…";
+  $("#wfCard").scrollIntoView({behavior:"smooth", block:"start"});
+  try{
+    const r = await api("/api/walkforward", {config: readForm(), start: $("#btStart").value, cost_bps: +$("#btCost").value});
+    const C = {out_of_sample:"#3fcf8e", hindsight:"#f5b84a", current:"#6aa6ff", benchmark:"#8a93a6"};
+    const N = {out_of_sample:"Out-of-sample (honest)", hindsight:"Best in hindsight", current:"Your settings", benchmark:"SPY hold"};
+    $("#wfLegend").innerHTML = Object.keys(C).map(k=>`<span><i style="background:${C[k]}"></i>${N[k]}</span>`).join("");
+    const st = r.stats, rows = [["out_of_sample"],["hindsight_best"],["current"],["benchmark"]];
+    const nm = {out_of_sample:N.out_of_sample, hindsight_best:N.hindsight+` <span class="muted" style="font-size:11px">(${esc(r.hindsight_label)})</span>`, current:N.current, benchmark:N.benchmark};
+    $("#wfOut").innerHTML = `<div class="grid g2" style="margin-top:4px"><div class="chart" id="wfChart"></div><div>
+      <table class="stats"><thead><tr><th class="l"></th><th>Return</th><th>CAGR</th><th>Sharpe</th><th>Max DD</th></tr></thead><tbody>
+      ${rows.map(([k])=>`<tr><td class="l" style="font-family:inherit">${nm[k]}</td><td class="${cls(st[k].total_return)}">${fmtP(st[k].total_return,1)}</td><td>${fmtP(st[k].cagr,1)}</td><td>${st[k].sharpe.toFixed(2)}</td><td class="down">${fmtP(st[k].max_drawdown,1)}</td></tr>`).join("")}
+      </tbody></table>
+      <div style="margin-top:12px;padding:10px 12px;border-radius:8px;background:var(--panel2);color:#c3c9d5;font-size:13px">${esc(r.verdict)}</div>
+      <div class="muted" style="font-size:12px;margin-top:6px">Saved as experiment #${r.experiment_id}.</div></div></div>
+      <table style="margin-top:16px"><thead><tr><th class="l">Unseen test period</th><th class="l">Setting picked from the prior 3 years</th><th>Prior Sharpe</th><th>Pick did</th><th>Your settings</th><th>SPY</th></tr></thead><tbody>
+      ${r.folds.map(f=>`<tr><td class="l num muted">${esc(f.test)}</td><td class="l">${esc(f.picked)}</td><td class="num">${f.train_sharpe.toFixed(2)}</td>
+        <td class="num ${cls(f.test_return)}">${fmtP(f.test_return,1)}</td><td class="num ${cls(f.current_return)}">${fmtP(f.current_return,1)}</td><td class="num muted">${fmtP(f.spy_return,1)}</td></tr>`).join("")}
+      </tbody></table>`;
+    lineChart($("#wfChart"), Object.keys(C).map(k=>({name:N[k], color:C[k], points:r.series[k]})), {dateOnly:true});
+  }catch(e){ $("#wfOut").innerHTML = `<span class="down">${esc(e.message)}</span>`; }
+  btn.disabled=false; btn.textContent="Walk-forward test";
+};
+
+/* ---------------- experiments ---------------- */
+let EXP = [], expSel = new Set();
+const headline = e => e.kind === "walkforward" ? e.stats.out_of_sample : e.stats.strategy;
+const benchOf = e => e.kind === "walkforward" ? e.stats.benchmark : e.stats.benchmark;
+function flat(o, p="", out={}){ for(const [k,v] of Object.entries(o||{})){ if(v && typeof v==="object" && !Array.isArray(v)) flat(v, p+k+".", out); else out[p+k]=v; } return out; }
+async function loadExperiments(){
+  try{
+    const r = await api("/api/experiments"); EXP = r.experiments;
+    expSel = new Set([...expSel].filter(id => EXP.some(e=>e.id===id)));
+    $("#expTable tbody").innerHTML = EXP.length ? EXP.map(e => { const h = headline(e), b = benchOf(e);
+      return `<tr>
+      <td class="l"><input type="checkbox" data-sel="${e.id}" ${expSel.has(e.id)?"checked":""}></td>
+      <td class="l muted num">${e.id}</td><td class="l muted num" style="font-size:12px">${tfmt(e.ts)}</td>
+      <td class="l"><span class="tag ${e.kind==="walkforward"?"reb":"live"}">${e.kind==="walkforward"?"walk-fwd":"backtest"}</span></td>
+      <td class="l" style="font-size:12px">${esc(e.label)}</td>
+      <td class="l muted num" style="font-size:12px">${esc(e.inputs.start||"csv")} · ${e.inputs.cost_bps}bps</td>
+      <td class="num ${cls(h.cagr)}">${fmtP(h.cagr,1)}</td>
+      <td class="num">${h.sharpe.toFixed(2)}${e.kind==="walkforward"?`<div class="muted" style="font-size:11px" title="best in hindsight">hindsight ${e.stats.hindsight_best.sharpe.toFixed(2)}</div>`:""}</td>
+      <td class="num down">${fmtP(h.max_drawdown,1)}</td>
+      <td class="num ${cls(h.cagr-b.cagr)}">${fmtP(h.cagr-b.cagr,1)}<div class="muted" style="font-size:11px">CAGR</div></td>
+      <td class="l"><input data-note="${e.id}" value="${esc(e.note)}" placeholder="add note…" style="width:150px;background:#0d1117;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:4px 6px;font-size:12px"></td>
+      <td style="white-space:nowrap"><button class="btn" data-load="${e.id}" style="padding:4px 9px">Load</button>
+        <button class="btn danger" data-del="${e.id}" style="padding:4px 9px">✕</button></td></tr>`; }).join("")
+      : '<tr><td colspan="12" class="empty">No experiments yet. Run a backtest or walk-forward test from the Settings tab.</td></tr>';
+    document.querySelectorAll("[data-sel]").forEach(el => el.onchange = () => {
+      const id = +el.dataset.sel; el.checked ? expSel.add(id) : expSel.delete(id);
+      if(expSel.size > 2){ const first=[...expSel][0]; expSel.delete(first); const o=document.querySelector(`[data-sel="${first}"]`); if(o) o.checked=false; }
+      renderCompare(); });
+    document.querySelectorAll("[data-note]").forEach(el => { const save = async () => {
+        try{ await api(`/api/experiments/${el.dataset.note}/note`, {note: el.value}); el.style.borderColor="var(--up)"; setTimeout(()=>el.style.borderColor="",900); }catch(e){ alertErr(e); } };
+      el.onchange = save; el.onkeydown = ev => { if(ev.key==="Enter") el.blur(); }; });
+    document.querySelectorAll("[data-load]").forEach(el => el.onclick = async () => {
+      const e = EXP.find(x=>x.id===+el.dataset.load); if(!cfgLoaded) await loadConfig();
+      renderFormWith(e.config); document.querySelector('nav button[data-tab="settings"]').click(); markChanged();
+      $("#formMsg").innerHTML += ` <span class="muted">(loaded from experiment #${e.id}; press Save to use it)</span>`; });
+    document.querySelectorAll("[data-del]").forEach(el => el.onclick = async () => {
+      if(!await confirmBox(`<h3 style="margin-top:0">Delete experiment #${el.dataset.del}?</h3>`, "Delete")) return;
+      try{ await api(`/api/experiments/${el.dataset.del}/delete`, {}); expSel.delete(+el.dataset.del); loadExperiments(); }catch(e){ alertErr(e); } });
+    renderCompare();
+  }catch(e){ $("#expTable tbody").innerHTML = `<tr><td colspan="12" class="empty down">${esc(e.message)}</td></tr>`; }
+}
+function renderCompare(){
+  const card = $("#cmpCard"); const sel = [...expSel].map(id => EXP.find(e=>e.id===id)).filter(Boolean).sort((a,b)=>a.id-b.id);
+  if(sel.length !== 2){ card.classList.add("hidden"); return; }
+  card.classList.remove("hidden"); const [a,b] = sel, fa = flat(a.config), fb = flat(b.config);
+  const keys = [...new Set([...Object.keys(fa), ...Object.keys(fb)])].filter(k => JSON.stringify(fa[k]) !== JSON.stringify(fb[k]));
+  const ha = headline(a), hb = headline(b);
+  const row = (l, va, vb, f, better) => { const d = vb - va; return `<tr><td class="l muted">${l}</td><td class="num">${f(va)}</td><td class="num">${f(vb)}</td><td class="num ${better==null?"":(better? (d>0?"up":"down") : (d>0?"down":"up"))}">${d>=0?"+":""}${f(d).replace("+","")}</td></tr>`; };
+  const pct = v => fmtP(v,1);
+  $("#cmpOut").innerHTML = `<div class="grid g2"><div>
+    <div class="muted" style="font-size:12px;margin-bottom:6px">Settings that differ</div>
+    ${keys.length ? `<table><thead><tr><th class="l">Setting</th><th class="l">#${a.id}</th><th class="l">#${b.id}</th></tr></thead><tbody>${keys.map(k=>`<tr><td class="l">${esc(k)}</td><td class="l num">${esc(JSON.stringify(fa[k]))}</td><td class="l num">${esc(JSON.stringify(fb[k]))}</td></tr>`).join("")}</tbody></table>`
+      : '<div class="muted">Identical settings.</div>'}
+    ${JSON.stringify(a.inputs)!==JSON.stringify(b.inputs)?`<div class="warn" style="font-size:12px;margin-top:8px">Different test inputs: #${a.id} ${esc(JSON.stringify(a.inputs))} vs #${b.id} ${esc(JSON.stringify(b.inputs))}</div>`:""}
+    ${a.kind!==b.kind?`<div class="warn" style="font-size:12px;margin-top:8px">Comparing a backtest with a walk-forward result. Walk-forward numbers are out-of-sample.</div>`:""}
+  </div><div>
+    <div class="muted" style="font-size:12px;margin-bottom:6px">Results (${a.kind==="walkforward"?"out-of-sample":"backtest"} vs ${b.kind==="walkforward"?"out-of-sample":"backtest"})</div>
+    <table class="stats"><thead><tr><th class="l"></th><th>#${a.id}</th><th>#${b.id}</th><th>Change</th></tr></thead><tbody>
+      ${row("Total return", ha.total_return, hb.total_return, pct, true)}
+      ${row("CAGR", ha.cagr, hb.cagr, pct, true)}
+      ${row("Volatility", ha.volatility, hb.volatility, pct, false)}
+      ${row("Sharpe", ha.sharpe, hb.sharpe, v=>v.toFixed(2), true)}
+      ${row("Max drawdown", ha.max_drawdown, hb.max_drawdown, pct, true)}
+    </tbody></table>
+    <div class="muted" style="font-size:12px;margin-top:8px">Small differences (a Sharpe change of about 0.1) are usually noise. Look for changes that hold up in walk-forward tests too.</div>
+  </div></div>`;
+}
+function renderFormWith(c){ const keep = cfg; cfg = c; renderForm(); cfg = keep; }
+
+/* ---------------- controls ---------------- */
+function confirmBox(html, yes="Confirm"){ return new Promise(res => { const d=$("#confirm"); $("#confirmBody").innerHTML=html; $("#cYes").textContent=yes;
+  $("#cYes").onclick=()=>{d.close();res(true)}; $("#cNo").onclick=()=>{d.close();res(false)}; d.showModal(); }); }
+async function kill(){
+  const ok = await confirmBox(`<h3 style="margin-top:0">Turn on the kill switch?</h3><p class="muted">The bot stops trading until you resume.</p>
+    <label class="toggle"><input type="checkbox" id="flat"> <span>Also sell all positions and cancel open orders</span></label>`, "Stop trading");
+  if(!ok) return; const flatten = $("#flat").checked;
+  if(flatten && !await confirmBox(`<h3 style="margin-top:0">Sell everything?</h3><p class="muted">All paper positions will be closed at market price.</p>`, "Sell all")) return;
+  try{ await api("/api/kill", {flatten}); loadState(); }catch(e){ alertErr(e); }
+}
+async function resume(){
+  const ok = await confirmBox(`<h3 style="margin-top:0">Resume trading?</h3><p class="muted">The bot trades again at its next scheduled run.</p>
+    <label class="toggle"><input type="checkbox" id="rp"> <span>Reset peak equity (drawdown measured from today)</span></label>`, "Resume");
+  if(!ok) return;
+  try{ await api("/api/resume", {reset_peak: $("#rp").checked}); loadState(); }catch(e){ alertErr(e); }
+}
+function alertErr(e){ $("#errBanner").textContent = e.message; $("#errBanner").style.display="block"; }
+
+/* ---------------- polling ---------------- */
+async function tick(){
+  if(document.hidden) return;
+  await loadState();
+  if(tab==="activity") loadActivity();
+}
+loadState().then(loadEquity);
+setInterval(tick, 15000);
+setInterval(() => { if(!document.hidden && tab==="overview") loadEquity(); }, 60000);
+document.addEventListener("visibilitychange", () => { if(!document.hidden) tick(); });
+window.addEventListener("resize", () => { if(tab==="overview") loadEquity(); });
+</script>
+</body>
+</html>

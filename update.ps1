@@ -23,10 +23,16 @@ function Notify($text) {
         $env_[$Matches[1]] = $Matches[2].Trim().Trim('"')
     }
     if ($env_.TELEGRAM_BOT_TOKEN -and $env_.TELEGRAM_CHAT_ID) {
-        try {
-            Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$($env_.TELEGRAM_BOT_TOKEN)/sendMessage" `
-                -Body @{ chat_id = $env_.TELEGRAM_CHAT_ID; text = $text } -TimeoutSec 10 | Out-Null
-        } catch { Log "Telegram send failed: $_" }
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        for ($try = 1; $try -le 3; $try++) {   # the network can be slow right after Docker restarts
+            try {
+                Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$($env_.TELEGRAM_BOT_TOKEN)/sendMessage" `
+                    -Body @{ chat_id = $env_.TELEGRAM_CHAT_ID; text = $text } -TimeoutSec 20 | Out-Null
+                return
+            } catch {
+                if ($try -eq 3) { Log "Telegram send failed after 3 tries: $_" } else { Start-Sleep -Seconds 10 }
+            }
+        }
     }
 }
 

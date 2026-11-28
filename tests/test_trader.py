@@ -489,42 +489,39 @@ def test_backtest_with_turbo(tmp_path):
 # ---------- Robinhood (fake MCP server; real account never touched) ----------
 
 class FakeRH:
-    SCHEMAS = {
-        "get_accounts": {}, "get_equity_positions": {"account_number": {"type": "string"}},
-        "get_equity_quotes": {"symbols": {"type": "array"}}, "get_equity_orders": {"account_number": {"type": "string"}},
-        "review_equity_order": {}, "cancel_equity_order": {"order_id": {"type": "string"}},
-        "place_equity_order": {"side": {"type": "string", "enum": ["buy", "sell"]}, "symbol": {"type": "string"},
-                               "order_type": {"type": "string", "enum": ["market", "limit"]}, "amount": {"type": "number"},
-                               "quantity": {"type": "number"}, "time_in_force": {"type": "string", "enum": ["gfd", "gtc"]}},
-    }
+    """Replies shaped like the real Robinhood Agentic Trading MCP server."""
 
     def __init__(self, review=None):
-        self.calls, self.review_reply = [], review or {"estimated_cost": 1}
+        self.calls = []
+        self.review_reply = review or {"order_checks": {}, "customer_approval_required": True}
 
     def params_of(self, tool):
-        return self.SCHEMAS.get(tool, {})
+        return {}
 
     def tools(self):
-        return {k: {"input_schema": {"properties": v}} for k, v in self.SCHEMAS.items()}
+        return {}
 
     def call(self, tool, args=None):
         self.calls.append((tool, dict(args or {})))
         if tool == "get_accounts":
-            return {"accounts": [{"account_number": "5QR11111", "type": "individual", "equity": "50000"},
-                                 {"account_number": "AG777777", "type": "agentic", "nickname": "Agentic",
-                                  "equity": "5000.00", "cash": "1200.00"}]}
+            return {"accounts": [{"account_number": "5QR11111", "type": "margin", "agentic_allowed": False, "state": "active"},
+                                 {"account_number": "AG777777", "type": "cash", "agentic_allowed": True, "state": "active"}]}
+        if tool == "get_portfolio":
+            return {"total_value": "5000.00", "cash": "1200.00", "buying_power": {"buying_power": "1200.0000"}}
         if tool == "get_equity_positions":
-            return {"data": [{"symbol": "SPY", "quantity": "3", "account_number": "AG777777", "market_value": "1800"},
-                             {"symbol": "AAPL", "quantity": "10", "account_number": "5QR11111", "market_value": "2000"},
-                             {"symbol": "TQQQ", "quantity": "20", "account_number": "AG777777"}]}
+            return {"positions": [{"symbol": "SPY", "quantity": "3", "average_buy_price": "500", "shares_available_for_sells": "3", "type": "long"},
+                                  {"symbol": "TQQQ", "quantity": "20", "average_buy_price": "90", "shares_available_for_sells": "20", "type": "long"},
+                                  {"symbol": "NKE", "quantity": "10", "average_buy_price": "40", "shares_available_for_sells": "10", "type": "long"}]}
         if tool == "get_equity_quotes":
-            return [{"symbol": "TQQQ", "last_trade_price": "100.0"}]
+            px = {"SPY": "600", "TQQQ": "100", "NKE": "50", "GLD": "200"}
+            return {"results": [{"quote": {"symbol": x, "last_trade_price": px.get(x, "100")}} for x in args["symbols"]]}
         if tool == "review_equity_order":
             return self.review_reply
         if tool == "place_equity_order":
             return {"id": f"ord{len(self.calls)}", "state": "queued"}
         if tool == "get_equity_orders":
-            return [{"id": "o1", "state": "queued"}, {"id": "o2", "state": "filled"}]
+            return {"orders": [{"id": "o1", "state": "queued", "symbol": "SPY", "agent_initiated": True},
+                               {"id": "o2", "state": "queued", "symbol": "NKE", "agent_initiated": False}]}
         return {}
 
 
@@ -541,15 +538,18 @@ def rh_settings(tmp_path, live=False):
     s.broker = "robinhood"
     s.robinhood.live_orders = live
     s.robinhood.max_order_usd, s.robinhood.max_day_usd = 2000, 4000
+    s.turbo.enabled = True
     return s
 
 
-def test_rh_finds_agentic_account_and_ignores_other_accounts(tmp_path):
+def test_rh_uses_agentic_allowed_account_and_leaves_other_stocks_alone(tmp_path):
     from trader.robinhood.broker import RobinhoodBroker
     rb = RobinhoodBroker(rh_settings(tmp_path), mcp=FakeRH(), data=FakeData())
     snap = rb.snapshot()
-    assert rb._acct_no == "AG777777" and snap.equity == 5000 and snap.cash == 1200
-    assert snap.positions == {"SPY": 1800.0, "TQQQ": 2000.0}   # AAPL is in another account; TQQQ priced via quote
+    assert rb._acct_no == "AG777777" and snap.cash == 1200
+    assert snap.positions == {"SPY": 1800.0, "TQQQ": 2000.0}       # NKE isn't in the strategy
+    assert snap.equity == 4500.0                                    # 5000 total minus $500 of NKE
+    assert [p["symbol"] for p in rb._unmanaged] == ["NKE"]
     assert ("get_equity_positions", {"account_number": "AG777777"}) in rb.mcp.calls
 
 
@@ -575,7 +575,9 @@ def test_rh_live_order_args_and_caps(tmp_path):
     rb.snapshot()
     assert rb.submit(Order("GLD", "buy", 1500.0)).startswith("ord")
     place = [a for t, a in fake.calls if t == "place_equity_order"][-1]
-    assert place == {"symbol": "GLD", "side": "buy", "order_type": "market", "time_in_force": "gfd", "amount": 1500.0}
+    ref = place.pop("ref_id")
+    assert ref and place == {"account_number": "AG777777", "symbol": "GLD", "side": "buy", "type": "market",
+                             "time_in_force": "gfd", "market_hours": "regular_hours", "dollar_amount": "1500.00"}
     with pytest.raises(RuntimeError, match="max_order_usd"):
         rb.submit(Order("GLD", "buy", 2500.0))
     rb.submit(Order("IEF", "buy", 1900.0))
@@ -584,14 +586,18 @@ def test_rh_live_order_args_and_caps(tmp_path):
     # selling is never capped, and a full exit sells the exact share count
     rb.submit(Order("TQQQ", "sell", 9000.0, close_all=True))
     sell = [a for t, a in fake.calls if t == "place_equity_order"][-1]
-    assert sell["quantity"] == 20 and "amount" not in sell
+    assert sell["quantity"] == "20" and "dollar_amount" not in sell
+    # cancel only touches open orders the agent placed for strategy symbols
+    rb.cancel_open_orders()
+    cancels = [a for t, a in fake.calls if t == "cancel_equity_order"]
+    assert cancels == [{"account_number": "AG777777", "order_id": "o1"}]
 
 
 def test_rh_review_block_stops_order(tmp_path):
     from trader.robinhood.broker import RobinhoodBroker
-    fake = FakeRH(review={"errors": ["insufficient buying power"]})
+    fake = FakeRH(review={"order_checks": {"buying_power": "Not enough buying power"}})
     rb = RobinhoodBroker(rh_settings(tmp_path, live=True), mcp=fake, data=FakeData())
-    with pytest.raises(RuntimeError, match="blocked"):
+    with pytest.raises(RuntimeError, match="flagged"):
         rb.submit(Order("GLD", "buy", 500.0))
     assert not any(t == "place_equity_order" for t, _ in fake.calls)
 

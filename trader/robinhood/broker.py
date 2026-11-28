@@ -69,8 +69,8 @@ def find_list(data, *hints):
 
 
 def is_agentic(acct: dict) -> bool:
-    blob = json.dumps(acct).lower()
-    return "agentic" in blob or '"mcp' in blob or "agent" in str(pick(acct, "type", "account_type", "nickname", "name", default="")).lower()
+    """Robinhood marks the one account an agent may trade with agentic_allowed=true."""
+    return acct.get("agentic_allowed") is True
 
 
 @dataclass
@@ -106,6 +106,7 @@ class RobinhoodBroker:
         self._data = data          # AlpacaBroker for prices + clock (lazy)
         self._acct_no = self.rh.account_number or None
         self._positions_qty: dict[str, float] = {}
+        self._unmanaged: list[dict] = []
 
     # ------------------------------------------------------------------ data from Alpaca
     @property
@@ -122,115 +123,123 @@ class RobinhoodBroker:
         return self.data.clock()
 
     # ------------------------------------------------------------------ account
-    def _with_account(self, tool: str, args: dict | None = None) -> dict:
-        args = dict(args or {})
-        props = self.mcp.params_of(tool)
-        for key in ("account_number", "account_id", "account"):
-            if key in props and self._acct_no:
-                args[key] = self._acct_no
-                break
-        return args
+    def strategy_symbols(self) -> set[str]:
+        st, tb = self.s.strategy, self.s.turbo
+        return set(st.universe) | {st.safe_asset} | ({tb.trade} if tb.enabled else set())
 
     def agentic_account(self) -> dict:
         accts = find_list(self.mcp.call("get_accounts"), "accounts", "results")
         if not accts:
             raise RuntimeError("Robinhood returned no accounts")
-        if self._acct_no:
-            for a in accts:
-                if str(pick(a, "account_number", "number", "id", default="")) == str(self._acct_no):
-                    return a
-            raise RuntimeError(f"Agentic account {self._acct_no} not found in your Robinhood accounts")
-        ag = [a for a in accts if is_agentic(a)]
-        if len(ag) != 1:
-            names = [f"{pick(a, 'account_number', 'number', default='?')} ({pick(a, 'type', 'account_type', 'nickname', 'name', default='?')})" for a in accts]
-            raise RuntimeError("Couldn't tell which account is the Agentic one. Set robinhood.account_number in "
-                               f"config.robinhood.yaml. Accounts seen: {names}")
-        self._acct_no = str(pick(ag[0], "account_number", "number", "id"))
-        return ag[0]
+        if self.rh.account_number:
+            match = [a for a in accts if str(a.get("account_number")) == str(self.rh.account_number)]
+            if not match:
+                raise RuntimeError(f"Account ending {str(self.rh.account_number)[-4:]} not found")
+            a = match[0]
+            if a.get("agentic_allowed") is False:
+                raise RuntimeError(f"Account ending {str(self.rh.account_number)[-4:]} is not agentic_allowed (read-only)")
+        else:
+            ag = [a for a in accts if a.get("agentic_allowed") is True]
+            if len(ag) != 1:
+                raise RuntimeError(f"Expected exactly one agentic_allowed account, found {len(ag)}. "
+                                   "Open/fund the Agentic account in the Robinhood app, or set robinhood.account_number.")
+            a = ag[0]
+        self._acct_no = str(a["account_number"])
+        return a
 
-    def _positions(self) -> list[dict]:
-        rows = find_list(self.mcp.call("get_equity_positions", self._with_account("get_equity_positions")), "positions", "results")
-        out = []
-        for p in rows:
-            acct = pick(p, "account_number", "account")
-            if acct and self._acct_no and str(acct) != str(self._acct_no):
-                continue  # positions from your other (non-agentic) accounts are read-only context; ignore
-            sym = pick(p, "symbol", "ticker")
-            qty = _num(pick(p, "quantity", "shares", "qty"))
-            if not sym or not qty:
-                continue
-            mv = _num(pick(p, "market_value", "equity", "value"))
-            price = _num(pick(p, "price", "last_price", "last_trade_price", "current_price"))
-            out.append({"symbol": str(sym).upper(), "qty": qty, "market_value": mv, "price": price,
-                        "avg_entry": _num(pick(p, "average_buy_price", "average_cost", "avg_cost", "cost_basis_per_share"))})
-        missing = [p["symbol"] for p in out if p["market_value"] is None]
-        if missing:
-            prices = self.quotes(missing)
-            for p in out:
-                if p["market_value"] is None and prices.get(p["symbol"]):
-                    p["price"] = prices[p["symbol"]]
-                    p["market_value"] = p["qty"] * prices[p["symbol"]]
-        self._positions_qty = {p["symbol"]: p["qty"] for p in out}
-        return out
+    def _acct(self) -> str:
+        if not self._acct_no:
+            self.agentic_account()
+        return self._acct_no
 
     def quotes(self, symbols: list[str]) -> dict[str, float]:
-        props = self.mcp.params_of("get_equity_quotes")
-        arg = "symbols" if "symbols" in props or not props else next(iter(props))
-        val = symbols if (props.get(arg, {}).get("type") in (None, "array")) else ",".join(symbols)
-        rows = find_list(self.mcp.call("get_equity_quotes", {arg: val}), "quotes", "results")
         out = {}
-        for q in rows:
-            sym = pick(q, "symbol", "ticker")
-            px = _num(pick(q, "last_trade_price", "last_price", "price", "ask_price", "mark"))
-            if sym and px:
-                out[str(sym).upper()] = px
+        for i in range(0, len(symbols), 20):  # Robinhood: up to 20 symbols per call keeps closes included
+            rows = find_list(self.mcp.call("get_equity_quotes", {"symbols": symbols[i:i + 20]}), "results", "quotes")
+            for r in rows:
+                q = r.get("quote", r) if isinstance(r, dict) else {}
+                sym, px = q.get("symbol"), _num(q.get("last_trade_price") or q.get("bid_price"))
+                if sym and px:
+                    out[str(sym).upper()] = px
         return out
+
+    def _positions(self, include_unmanaged: bool = False) -> list[dict]:
+        rows = find_list(self.mcp.call("get_equity_positions", {"account_number": self._acct()}), "positions", "results")
+        out = []
+        for p in rows:
+            sym, qty = p.get("symbol"), _num(p.get("quantity"))
+            if not sym or not qty or str(p.get("type", "long")).lower() != "long":
+                continue
+            out.append({"symbol": str(sym).upper(), "qty": qty, "avg_entry": _num(p.get("average_buy_price")),
+                        "sellable": _num(p.get("shares_available_for_sells")) or qty})
+        prices = self.quotes([p["symbol"] for p in out]) if out else {}
+        for p in out:
+            p["price"] = prices.get(p["symbol"])
+            p["market_value"] = p["qty"] * p["price"] if p["price"] else None
+            p["managed"] = p["symbol"] in self.strategy_symbols()
+        self._positions_qty = {p["symbol"]: p["sellable"] for p in out}
+        self._unmanaged = [p for p in out if not p["managed"]]
+        return out if include_unmanaged else [p for p in out if p["managed"]]
+
+    def portfolio(self) -> dict:
+        return self.mcp.call("get_portfolio", {"account_number": self._acct()})
 
     def snapshot(self) -> AccountSnapshot:
         a = self.agentic_account()
-        pos = self._positions()
-        mv = sum(p["market_value"] or 0 for p in pos)
-        cash = _num(pick(a, "cash", "cash_balance", "buying_power", "cash_available_for_trading", "withdrawable_cash")) or 0.0
-        equity = _num(pick(a, "equity", "total_equity", "portfolio_value", "total_value", "account_value")) or (cash + mv)
-        last = _num(pick(a, "last_equity", "previous_close_equity", "equity_previous_close", "previous_equity")) or equity
+        pf = self.portfolio()
+        pos = self._positions(include_unmanaged=True)
+        managed = [p for p in pos if p["managed"]]
+        unmanaged_value = sum(p["market_value"] or 0 for p in pos if not p["managed"])
+        cash = _num(pf.get("cash"))
+        bp = pf.get("buying_power")
+        bp = _num(bp.get("buying_power")) if isinstance(bp, dict) else _num(bp)
+        cash = min(x for x in (cash, bp) if x is not None) if (cash is not None or bp is not None) else 0.0
+        total = _num(pf.get("total_value")) or (cash + sum(p["market_value"] or 0 for p in pos))
+        # Holdings outside the strategy (e.g. stocks you bought yourself) are left alone and not counted as
+        # money the bot can invest.
+        equity = total - unmanaged_value
         clk = self.clock()
-        status = "ACTIVE" if not pick(a, "deactivated", "is_deactivated", "locked") else "INACTIVE"
-        return AccountSnapshot(equity=equity, last_equity=last, cash=cash,
-                               positions={p["symbol"]: p["market_value"] or 0.0 for p in pos},
+        status = "ACTIVE" if (a.get("state", "active") == "active" and not a.get("deactivated")) else "INACTIVE"
+        return AccountSnapshot(equity=equity, last_equity=equity, cash=cash,
+                               positions={p["symbol"]: p["market_value"] or 0.0 for p in managed},
                                market_open=bool(clk["is_open"]), account_status=status)
 
     # ------------------------------------------------------------------ orders
     def _order_args(self, o: Order) -> dict:
-        props = self.mcp.params_of("place_equity_order")
-        args = {"symbol": o.symbol, "side": o.side, "order_type": "market"}
-        if "time_in_force" in props:
-            enum = props["time_in_force"].get("enum") or []
-            args["time_in_force"] = next((e for e in ("gfd", "day", "DAY", "GFD") if e in enum), enum[0] if enum else "gfd")
-        ot_enum = props.get("order_type", {}).get("enum") or []
-        if ot_enum and "market" not in ot_enum:
-            args["order_type"] = next((e for e in ot_enum if "market" in e.lower()), ot_enum[0])
-        side_enum = props.get("side", {}).get("enum") or []
-        if side_enum and o.side not in side_enum:
-            args["side"] = next((e for e in side_enum if e.lower() == o.side), o.side)
+        args = {"account_number": self._acct(), "symbol": o.symbol, "side": o.side, "type": "market",
+                "time_in_force": "gfd", "market_hours": "regular_hours"}
         if o.close_all:
             qty = self._positions_qty.get(o.symbol)
-            if not qty:
-                self._positions()
+            if qty is None:
+                self._positions(include_unmanaged=True)
                 qty = self._positions_qty.get(o.symbol)
             if not qty:
-                raise RuntimeError(f"No {o.symbol} position to sell")
-            args["quantity"] = qty
+                raise RuntimeError(f"No sellable {o.symbol} shares")
+            args["quantity"] = f"{qty:.6f}".rstrip("0").rstrip(".")
         else:
-            args["amount"] = round(o.notional, 2)  # dollar amount (fractional shares)
+            args["dollar_amount"] = f"{o.notional:.2f}"  # fractional, dollar-based market order
         return args
+
+    @staticmethod
+    def _checks(review) -> list:
+        """Pre-trade alerts from review_equity_order (empty = fine)."""
+        if not isinstance(review, dict):
+            return []
+        oc = review.get("order_checks")
+        if not oc:
+            return []
+        if isinstance(oc, dict):
+            return [f"{k}: {v}" for k, v in oc.items() if v]
+        return list(oc) if isinstance(oc, list) else [str(oc)]
 
     def review(self, o: Order) -> str:
         """Simulate an order with Robinhood (places nothing). Returns a short summary."""
         res = self.mcp.call("review_equity_order", self._order_args(o))
-        warnings = pick(res, "warnings", "alerts", "errors", default=None) if isinstance(res, dict) else None
-        if warnings:
-            return f"Robinhood review warnings: {warnings}"
-        return "Robinhood review OK"
+        checks = self._checks(res)
+        approval = isinstance(res, dict) and res.get("customer_approval_required")
+        if checks:
+            return "Robinhood flagged: " + "; ".join(map(str, checks))
+        return "Robinhood review OK" + (" (would need your approval in the app)" if approval else "")
 
     def submit(self, o: Order) -> str:
         # Caps limit new money going in (buys). Sells always go through: they reduce risk,
@@ -242,12 +251,13 @@ class RobinhoodBroker:
                 raise RuntimeError(f"{o} would exceed today's buy limit max_day_usd ${self.rh.max_day_usd:,.0f}; not sent")
         args = self._order_args(o)
         rev = self.mcp.call("review_equity_order", args)
-        blocking = pick(rev, "errors", "blocking", default=None) if isinstance(rev, dict) else None
-        if blocking:
-            raise RuntimeError(f"Robinhood review blocked {o}: {blocking}")
+        checks = self._checks(rev)
+        if checks:
+            raise RuntimeError(f"Robinhood review flagged {o}: {'; '.join(map(str, checks))}")
         if not self.live:
             return "shadow"
-        res = self.mcp.call("place_equity_order", args)
+        import uuid
+        res = self.mcp.call("place_equity_order", {**args, "ref_id": str(uuid.uuid4())})
         if o.side == "buy":
             self.ledger.add(o.notional)
         oid = pick(res, "id", "order_id") if isinstance(res, dict) else None
@@ -258,17 +268,14 @@ class RobinhoodBroker:
     def cancel_open_orders(self) -> None:
         if not self.live:
             return
-        rows = find_list(self.mcp.call("get_equity_orders", self._with_account("get_equity_orders")), "orders", "results")
+        rows = find_list(self.mcp.call("get_equity_orders", {"account_number": self._acct(), "state_group": "open"}), "orders")
         for r in rows:
-            st = str(pick(r, "state", "status", default="")).lower()
-            if st in ("queued", "unconfirmed", "confirmed", "open", "pending", "partially_filled", "new", "accepted"):
-                oid = pick(r, "id", "order_id")
-                if oid:
-                    key = next(iter(self.mcp.params_of("cancel_equity_order")), "order_id")
-                    self.mcp.call("cancel_equity_order", {key: oid})
+            # only cancel orders this bot's agent placed; leave anything you placed yourself alone
+            if r.get("id") and r.get("agent_initiated") and r.get("symbol") in self.strategy_symbols():
+                self.mcp.call("cancel_equity_order", {"account_number": self._acct(), "order_id": r["id"]})
 
     def flatten(self) -> None:
-        for p in self._positions():
+        for p in self._positions():  # strategy holdings only; your own stocks are left alone
             self.submit(Order(p["symbol"], "sell", p["market_value"] or 0.0, close_all=True))
 
     # ------------------------------------------------------------------ dashboard helpers (same shape as AlpacaBroker)
@@ -279,7 +286,7 @@ class RobinhoodBroker:
 
     def positions_detail(self) -> list[dict]:
         out = []
-        for p in self._positions():
+        for p in self._positions():  # strategy holdings only
             cost = (p["avg_entry"] or 0) * p["qty"]
             mv = p["market_value"] or 0.0
             out.append({"symbol": p["symbol"], "qty": p["qty"], "avg_entry": p["avg_entry"], "price": p["price"],
@@ -289,13 +296,17 @@ class RobinhoodBroker:
         return out
 
     def recent_orders(self, limit: int = 50) -> list[dict]:
-        rows = find_list(self.mcp.call("get_equity_orders", self._with_account("get_equity_orders")), "orders", "results")[:limit]
-        return [{"id": str(pick(r, "id", "order_id", default="")), "submitted_at": pick(r, "created_at", "submitted_at"),
-                 "filled_at": pick(r, "last_transaction_at", "filled_at"), "symbol": pick(r, "symbol", "ticker"),
-                 "side": str(pick(r, "side", default="")).lower(), "notional": _num(pick(r, "dollar_based_amount", "amount", "notional")),
-                 "qty": _num(pick(r, "quantity", "qty")), "filled_qty": _num(pick(r, "cumulative_quantity", "filled_quantity")),
-                 "filled_avg_price": _num(pick(r, "average_price", "filled_avg_price")),
-                 "status": str(pick(r, "state", "status", default=""))} for r in rows]
+        rows = find_list(self.mcp.call("get_equity_orders", {"account_number": self._acct()}), "orders")[:limit]
+        out = []
+        for r in rows:
+            dba = r.get("dollar_based_amount")
+            out.append({"id": str(r.get("id", "")), "submitted_at": r.get("created_at"), "filled_at": r.get("last_transaction_at"),
+                        "symbol": r.get("symbol"), "side": str(r.get("side", "")).lower(),
+                        "notional": _num(dba.get("amount")) if isinstance(dba, dict) else _num(dba),
+                        "qty": _num(r.get("quantity")), "filled_qty": _num(r.get("cumulative_quantity")),
+                        "filled_avg_price": _num(r.get("average_price")),
+                        "status": str(r.get("state", "")) + ("" if r.get("agent_initiated") else " (you)")})
+        return out
 
     def portfolio_history(self, period: str = "1M", timeframe: str = "1D") -> list:
         return []  # not offered by the Robinhood MCP; the dashboard falls back to the bot's own equity journal

@@ -214,13 +214,15 @@ def cmd_robinhood(s, args):
     print("\n== Accounts (numbers shortened)")
     for a in find_list(mcp.call("get_accounts"), "accounts", "results"):
         no = str(pick(a, "account_number", "number", "id", default="?"))
-        print(f"  ...{no[-4:]}  type={pick(a, 'type', 'account_type', default='?')}  name={pick(a, 'nickname', 'name', default='')}"
-              f"  agentic={'yes' if is_agentic(a) else 'no'}")
+        print(f"  ...{no[-4:]}  {a.get('brokerage_account_type', '?')}/{a.get('type', '?')}"
+              f"  {'<- AGENTIC (bot trades here)' if is_agentic(a) else 'read-only'}")
     try:
         snap = rb.snapshot()
-        print(f"\n== Agentic account ...{str(rb._acct_no)[-4:]}: equity ${snap.equity:,.2f}, cash ${snap.cash:,.2f}")
+        print(f"\n== Agentic account ...{str(rb._acct_no)[-4:]}: strategy money ${snap.equity:,.2f}, cash ${snap.cash:,.2f}")
         for sym, mv in snap.positions.items():
-            print(f"  {sym:6} ${mv:,.2f}")
+            print(f"  {sym:6} ${mv:,.2f}  (managed by the strategy)")
+        for p in rb._unmanaged:
+            print(f"  {p['symbol']:6} ${(p['market_value'] or 0):,.2f}  (not in the strategy: left alone)")
     except Exception as e:
         print("\n!! Could not read the Agentic account:", e)
     if args.raw:

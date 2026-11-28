@@ -165,6 +165,48 @@ def short_error(data: Any) -> str:
     return txt[:200]
 
 
+_KV_RE = re.compile(r"([A-Za-z][A-Za-z0-9 &/()]*?):\s*(.*?)(?=\s{2,}[A-Za-z][A-Za-z0-9 &/()]*?:|$)")
+
+
+def _key(k: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+
+
+def _kv(line: str) -> dict:
+    line = re.sub(r"^\s*\d+\.\s*", "", line.strip())
+    return {_key(k): (None if v.strip() in ("", "N/A") else v.strip()) for k, v in _KV_RE.findall(line)}
+
+
+def text_rows(data: Any, marker: str, rename: dict | None = None) -> Any:
+    """The local Webull MCP answers in text ('Symbol: MP  Qty: 3  ...' per line). Turn that into dicts."""
+    if not isinstance(data, str):
+        return data
+    rows = []
+    for line in data.splitlines():
+        if marker in line:
+            r = _kv(line)
+            for a, b in (rename or {}).items():
+                if a in r:
+                    r[b] = r.pop(a)
+            rows.append(r)
+    return {"list": rows}
+
+
+def text_balance(data: Any) -> Any:
+    """Top-level 'Key:   value' lines of the balance reply (stops at the per-currency '---' section)."""
+    if not isinstance(data, str):
+        return data
+    out = {}
+    for line in data.splitlines():
+        if "---" in line:
+            break
+        if ":" in line and not line.lstrip().startswith(("⚠", "===")):
+            k, v = line.split(":", 1)
+            v = v.strip()
+            out.setdefault(_key(k), None if v in ("", "N/A") else v)
+    return out
+
+
 def login(state_dir: Path = STATE_DIR) -> int:
     """Create the Webull API token (approve in the Webull app if 2FA is on). Returns the exit code."""
     return subprocess.call([sys.executable, "-m", SERVER_MODULE, "auth"],
@@ -205,7 +247,7 @@ class WebullView:
             t = self._tools()
             if not t["list"] and not t["positions"]:
                 raise RuntimeError(f"Couldn't find Webull account tools. Available: {sorted(t['all'])[:40]}")
-            accts = find_list(await call(t["list"]), "accounts", "account_list", "data", "list") if t["list"] else [{}]
+            accts = find_list(text_rows(await call(t["list"]), "ID:"), "accounts", "account_list", "data", "list") if t["list"] else [{}]
             if not accts:
                 raise RuntimeError("Webull returned no accounts for this App Key")
             results, ids = [], []
@@ -218,7 +260,9 @@ class WebullView:
                         continue
                     p = _acct_param(t["all"][tool]["input_schema"])
                     try:
-                        results.append(await call(tool, {p: aid} if (p and aid) else {}))
+                        r = await call(tool, {p: aid} if (p and aid) else {})
+                        # Webull's text 'Cost' column is the per-share cost
+                        results.append(text_balance(r) if key == "balance" else text_rows(r, "Symbol:", {"cost": "cost_price"}))
                     except Exception as e:  # one failed lookup shouldn't sink the rest
                         results.append(e)
             return t, accts, ids, results
@@ -241,11 +285,11 @@ class WebullView:
                 qty = _num(pick(r, "quantity", "qty", "position", "shares", "holding_quantity"))
                 if not sym or not qty:
                     continue
-                price = _num(pick(r, "last_price", "lastPrice", "market_price", "price", "close"))
+                price = _num(pick(r, "last_price", "lastPrice", "market_price", "price", "last", "close"))
                 val = _num(pick(r, "market_value", "marketValue", "value")) or (qty * price if price else None)
                 avg = _num(pick(r, "cost_price", "costPrice", "average_cost", "avg_cost", "unit_cost", "average_price"))
                 cost = _num(pick(r, "cost", "total_cost", "cost_basis")) or (qty * avg if avg else None)
-                pl = _num(pick(r, "unrealized_profit_loss", "unrealizedProfitLoss", "unrealized_pl", "pnl")) \
+                pl = _num(pick(r, "unrealized_profit_loss", "unrealizedProfitLoss", "unrealized_pl", "unrealized_p_l", "pnl")) \
                     or ((val - cost) if (val is not None and cost) else None)
                 day_pct = _num(pick(r, "day_change_rate", "changeRatio", "change_ratio", "day_pl_rate"))
                 positions.append({"symbol": str(sym).upper(), "qty": qty, "price": price, "value": val,
@@ -255,12 +299,12 @@ class WebullView:
                                   "bot": False})
             positions.sort(key=lambda p: -(p["value"] or 0))
             equities = sum(p["value"] or 0 for p in positions)
-            cash = _num(pick(bal, "cash_balance", "cashBalance", "total_cash", "cash", "settled_cash", "available_cash")) or 0.0
+            cash = _num(pick(bal, "total_cash_balance", "cash_balance", "cashBalance", "total_cash", "cash", "settled_cash", "available_cash")) or 0.0
             total = _num(pick(bal, "total_asset", "totalAsset", "net_liquidation", "netLiquidation", "total_value",
                               "account_value", "total_market_value")) or (equities + cash)
-            kind = str(pick(a, "account_type", "accountType", "type", default="") or "").replace("_", " ").title()
-            label = pick(a, "nickname", "account_name", "name", default="") or (f"Webull {kind}".strip() or "Webull")
-            out.append({"broker": "webull", "last4": str(aid or "")[-4:] or "—", "label": str(label), "kind": kind or "Brokerage",
+            kind = str(pick(a, "account_type", "accountType", "type", default="") or "").lower().replace("_", " ").title()
+            label = pick(a, "nickname", "account_name", "name", "label", default="") or (f"Webull {kind}".strip() or "Webull")
+            out.append({"broker": "webull", "last4": str(pick(a, "number", "account_number", default=None) or aid or "")[-4:] or "—", "label": str(label), "kind": kind or "Brokerage",
                         "type": kind.lower() or None, "management": "Self-directed", "bot": False,
                         "total": total, "cash": cash, "equities": equities, "crypto": 0.0, "options": 0.0,
                         "positions": positions, "day_pl": sum(p["day_pl"] or 0 for p in positions),

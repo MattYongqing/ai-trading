@@ -682,6 +682,36 @@ def test_webull_error_text_is_an_error_not_a_zero_account():
         WebullView(fake).all_accounts()
 
 
+def test_webull_text_replies_are_parsed():
+    from trader.webull import WebullView
+    fake = FakeWebull()
+    fake.list_reply = ("Disclaimer...\n\n=== Account List ===\n"
+                       "1. ID: ABC123XYZ4455  User ID: U1  Number: 5UX4455  Type: MARGIN  Class: X_MARGIN  Label: Individual Margin")
+    bal = ("=== Account Balance ===\nCurrency:              USD\nTotal Cash Balance:    50.00\n"
+           "Total Market Value:    450.00\nNet Liquidation:       500.00\n\n  --- USD ---\n  Cash Balance:        50.00\n")
+    pos = ("=== Positions ===\n"
+           "  Symbol: MP  Position ID: P1  Qty: 3  Type: EQUITY  Cost: 50.00  Last: 60.00  Market Value: 180.00  Unrealized P&L: 30.00  Currency: USD\n"
+           "  Symbol: AR  Position ID: P2  Qty: 10  Type: EQUITY  Cost: 20.00  Last: 27.00  Market Value: 270.00  Unrealized P&L: 70.00  Currency: USD")
+    orig = fake.session
+
+    def session(fn):
+        async def wrap(call):
+            async def c(tool, args=None):
+                if tool == "get_account_balance":
+                    return bal
+                if tool == "get_account_positions":
+                    return pos
+                return await call(tool, args)
+            return await fn(c)
+        return orig(wrap)
+    fake.session = session
+    a = WebullView(fake).all_accounts()[0]
+    assert a["last4"] == "4455" and a["label"] == "Individual Margin" and a["total"] == 500.0 and a["cash"] == 50.0
+    mp = next(p for p in a["positions"] if p["symbol"] == "MP")
+    assert mp["qty"] == 3 and mp["avg_cost"] == 50.0 and mp["value"] == 180.0 and mp["pl"] == 30.0
+    assert round(a["equities"], 2) == 450.0
+
+
 def test_webull_client_refuses_trading_tools(tmp_path):
     from trader.webull import WebullMCP
     m = WebullMCP(state_dir=tmp_path)

@@ -1,7 +1,92 @@
-# Pull the latest code and rebuild. Run from this folder:  .\update.ps1
-# Your .env, config.yaml and state\ (journal, kill switch) are not touched.
-git pull --ff-only
-if ($LASTEXITCODE -ne 0) { Write-Host "git pull failed - see message above"; exit 1 }
-if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
-if (Test-Path .venv) { .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt }
-docker compose up -d --build
+# Pull the latest code from GitHub and rebuild the containers, only when something changed.
+#   .\update.ps1          update if there are new commits (skips during market hours)
+#   .\update.ps1 -Force   rebuild now even if nothing changed or the market is open
+# Your .env, config.yaml and state\ (journal, kill switch) are never touched.
+param([switch]$Force)
+
+$ErrorActionPreference = "Continue"   # native tools (git, docker) write progress to stderr; we check exit codes instead
+Set-Location -Path $PSScriptRoot
+$log = Join-Path $PSScriptRoot "state\update.log"
+New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "state") | Out-Null
+
+function Log($msg) {
+    $line = "{0}  {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
+    Write-Host $line
+    Add-Content -Path $log -Value $line
+}
+
+function Notify($text) {
+    # Telegram alert using the bot settings in .env (silently skipped if not set)
+    if (-not (Test-Path .env)) { return }
+    $env_ = @{}
+    Get-Content .env | Where-Object { $_ -match '^\s*([A-Z_]+)\s*=\s*(.*)$' } | ForEach-Object {
+        $env_[$Matches[1]] = $Matches[2].Trim().Trim('"')
+    }
+    if ($env_.TELEGRAM_BOT_TOKEN -and $env_.TELEGRAM_CHAT_ID) {
+        try {
+            Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$($env_.TELEGRAM_BOT_TOKEN)/sendMessage" `
+                -Body @{ chat_id = $env_.TELEGRAM_CHAT_ID; text = $text } -TimeoutSec 10 | Out-Null
+        } catch { Log "Telegram send failed: $_" }
+    }
+}
+
+function Wait-Docker {
+    for ($i = 0; $i -lt 2; $i++) {
+        docker info *> $null
+        if ($LASTEXITCODE -eq 0) { return $true }
+        if ($i -eq 0) {
+            $exe = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
+            if (Test-Path $exe) { Log "Starting Docker Desktop..."; Start-Process $exe }
+            for ($t = 0; $t -lt 36; $t++) {   # wait up to 3 minutes
+                Start-Sleep -Seconds 5
+                docker info *> $null
+                if ($LASTEXITCODE -eq 0) { return $true }
+            }
+        }
+    }
+    return $false
+}
+
+try {
+    # Don't restart the bot while it might be trading (9:25 am - 4:05 pm ET on weekdays).
+    $et = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId((Get-Date), "Eastern Standard Time")
+    $mins = $et.Hour * 60 + $et.Minute
+    $marketHours = ($et.DayOfWeek -ne "Saturday") -and ($et.DayOfWeek -ne "Sunday") -and ($mins -ge 565) -and ($mins -le 965)
+    if ($marketHours -and -not $Force) { Log "Market hours (ET); skipping. Use -Force to update anyway."; exit 0 }
+
+    git fetch --quiet origin main
+    if ($LASTEXITCODE -ne 0) { throw "git fetch failed (no internet, or GitHub sign-in needed)" }
+    $local = (git rev-parse HEAD).Trim()
+    $remote = (git rev-parse origin/main).Trim()
+
+    if ($local -eq $remote -and -not $Force) {
+        # Nothing new. Still make sure the bot is running.
+        if (Wait-Docker) {
+            $running = docker compose ps --status running --services 2>$null
+            if (-not ($running -match "papertrader")) { Log "Containers not running; starting them."; docker compose up -d | Out-Null }
+        }
+        Log "Up to date ($($local.Substring(0,7)))."
+        exit 0
+    }
+
+    $changes = git log --oneline "$local..$remote" 2>$null
+    git pull --ff-only --quiet origin main
+    if ($LASTEXITCODE -ne 0) { throw "git pull failed: local code files were edited. Run 'git status' to see which." }
+    if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+    if (Test-Path .venv) { & .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt }
+
+    if (-not (Wait-Docker)) { throw "Docker Desktop is not running and could not be started" }
+    docker compose up -d --build 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "docker compose build failed; run 'docker compose up -d --build' to see why" }
+
+    $new = (git rev-parse --short HEAD).Trim()
+    Log "Updated to $new"
+    $msg = "Paper trader updated to $new"
+    if ($changes) { $msg += "`n" + (($changes | Select-Object -First 8) -join "`n") }
+    Notify $msg
+}
+catch {
+    Log "UPDATE FAILED: $_"
+    Notify "Paper trader auto-update failed: $_"
+    exit 1
+}

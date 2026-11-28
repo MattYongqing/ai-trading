@@ -100,16 +100,26 @@ open http://localhost:8099 (user `matt`, password `demo`).
 
 ## Updating
 
-The code lives at https://github.com/MattYongqing/ai-trading. To get the latest version:
+The code lives at https://github.com/MattYongqing/ai-trading.
+
+**Automatic (Windows):** run this once from the folder:
 
 ```powershell
-.\update.ps1        # Windows
-./update.sh         # Linux server
+powershell -ExecutionPolicy Bypass -File .\install-autoupdate.ps1
 ```
 
-That runs `git pull` and rebuilds the containers. Your `.env` (keys), `config.yaml` (settings) and
-`state/` (journal, experiments, kill switch) are not in git, so updates never touch them. New settings
-added in an update use their defaults until you change them on the dashboard.
+That creates a scheduled task, "PaperTrader AutoUpdate", which runs `update.ps1` every day at 6:00 pm
+and when you sign in. It only rebuilds when GitHub has new code, never during market hours
+(9:25 am – 4:05 pm ET), starts Docker Desktop if it's closed, restarts the bot if it stopped, and sends
+a Telegram message when it updates or fails. History is kept in `state\update.log`.
+To remove it: `Unregister-ScheduledTask -TaskName "PaperTrader AutoUpdate" -Confirm:$false`.
+
+**Manual:** `.\update.ps1` (add `-Force` to rebuild now even during market hours). On Linux: `./update.sh`.
+
+Your `.env` (keys), `config.yaml` (settings) and `state/` (journal, experiments, kill switch) are not in
+git, so updates never touch them. New settings added in an update use their defaults until you change
+them on the dashboard. Tip: in Docker Desktop → Settings → General, turn on "Start Docker Desktop when
+you sign in" so the bot comes back after a reboot.
 
 ## Day-to-day commands
 

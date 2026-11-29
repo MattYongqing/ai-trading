@@ -134,15 +134,23 @@ def replay(O: pd.DataFrame, C: pd.DataFrame, V: pd.DataFrame, M: pd.DataFrame, s
 
 
 # ----------------------------------------------------------------------------- live data
+def data_keys() -> tuple[str, str]:
+    """Market data is the same from any Alpaca account: prefer the swing account's keys, else the main ones."""
+    for k, v in (("ALPACA_SWING_API_KEY", "ALPACA_SWING_SECRET_KEY"), ("ALPACA_API_KEY", "ALPACA_SECRET_KEY")):
+        if os.environ.get(k, "").strip() and os.environ.get(v, "").strip():
+            return os.environ[k].strip(), os.environ[v].strip()
+    return "", ""
+
+
 def fetch_bars(syms: list[str], days: int = 300) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Daily open/close/volume (split+dividend adjusted) through today's close, from Alpaca."""
     from alpaca.data.enums import Adjustment, DataFeed
     from alpaca.data.historical import StockHistoricalDataClient
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame
-    key, sec = os.environ.get("ALPACA_API_KEY", ""), os.environ.get("ALPACA_SECRET_KEY", "")
+    key, sec = data_keys()
     if not key:
-        raise RuntimeError("ALPACA_API_KEY missing in .env (used for price data)")
+        raise RuntimeError("No Alpaca keys in .env (ALPACA_SWING_API_KEY or ALPACA_API_KEY, used for price data)")
     client = StockHistoricalDataClient(key, sec)
     end = datetime.now(NY) - timedelta(minutes=16)        # free plan: SIP data older than 15 minutes
     start = end - timedelta(days=int(days * 1.5) + 10)

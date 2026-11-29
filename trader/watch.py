@@ -46,7 +46,15 @@ def owned(h: dict) -> dict[str, dict]:
 
 
 def _alpaca(s: Settings):
+    """Price data only. Uses the swing paper account's keys when present (data is the same from any account),
+    so alerts keep working even if the main bot's keys are being replaced."""
+    import copy
+    import os
     from .broker import AlpacaBroker
+    k, v = os.environ.get("ALPACA_SWING_API_KEY", "").strip(), os.environ.get("ALPACA_SWING_SECRET_KEY", "").strip()
+    if k and v:
+        s = copy.copy(s)
+        s.api_key, s.secret_key = k, v
     return AlpacaBroker(s)
 
 

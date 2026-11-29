@@ -46,7 +46,7 @@ def _stats(eq: pd.Series, turnover: float | None = None) -> dict:
 
 def run_backtest(closes: pd.DataFrame, s: Settings, cost_bps: float = 5.0,
                  benchmark: str = "SPY", start_capital: float = 100_000.0,
-                 start: str | pd.Timestamp | None = None) -> BacktestResult:
+                 start: str | pd.Timestamp | None = None, rebalance_offset: int = 0) -> BacktestResult:
     st, tb = s.strategy, s.turbo
     turbo = tb.enabled
     syms = st.universe + [st.safe_asset] + ([tb.trade] if turbo else [])
@@ -91,6 +91,12 @@ def run_backtest(closes: pd.DataFrame, s: Settings, cost_bps: float = 5.0,
         key = (iso["year"] * 100 + iso["week"]).to_numpy() if st.rebalance == "weekly" \
             else (dates.year * 100 + dates.month).to_numpy()
         reb = np.r_[True, key[1:] != key[:-1]]
+        if rebalance_offset:   # research: rebalance on the Nth trading day of each period instead of the first
+            pos_in = np.zeros(len(dates), dtype=int)
+            for k in range(1, len(dates)):
+                pos_in[k] = 0 if key[k] != key[k - 1] else pos_in[k - 1] + 1
+            reb = pos_in == rebalance_offset
+            reb[0] = True
     cur, last_reb, turnover = start_capital, None, 0.0
     for k, d in enumerate(dates):
         r = R[k]

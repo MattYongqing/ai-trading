@@ -23,7 +23,7 @@ import pandas as pd
 
 MAX_POS = 10
 COST = 0.001          # 0.10% per side
-START = "2016-03-01"  # after the 200-day warm-up
+START = "2016-11-01"  # Alpaca history starts 2016-01; this is after the 200-day warm-up
 
 
 def rsi(px: pd.DataFrame, n=2) -> pd.DataFrame:
@@ -125,10 +125,11 @@ def main(path, irx_path=None):
     C, V = C[stocks].ffill(limit=3), V[stocks]
     M = member_mask(members, C.index, stocks)
     rf = pd.Series(0.0, index=C.index)
-    if irx_path and os.path.exists(irx_path):
-        raw = pickle.load(open(irx_path, "rb"))
-        if "^IRX" in raw:
-            rf = (raw["^IRX"].reindex(C.index).ffill() / 100 / 252).fillna(0.0)
+    irx = d.get("^IRX")
+    if irx is None and irx_path and os.path.exists(irx_path):
+        irx = pickle.load(open(irx_path, "rb")).get("^IRX")
+    if irx is not None:
+        rf = (irx.reindex(C.index).ffill() / 100 / 252).fillna(0.0)
     rf_d = rf.to_dict()
 
     sma200, sma50, sma5 = C.rolling(200).mean(), C.rolling(50).mean(), C.rolling(5).mean()

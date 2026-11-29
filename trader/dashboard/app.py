@@ -91,6 +91,50 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
     async def errors(request, exc):  # show the reason in the UI instead of a blank 500
         return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
 
+    # ------------------------------------------------------------------ installable app (PWA)
+    # These files hold nothing private, so they're served without the password (browsers fetch them that way).
+    APP = {"alpaca": ("Paper Trader", "Paper", "paper", "#2563eb"),
+           "robinhood": ("Robinhood Trader", "Robinhood", "robinhood", "#0f9d58"),
+           "webull": ("Webull Trader", "Webull", "webull", "#d97706")}
+
+    def app_info():
+        try:
+            br = settings().broker
+        except Exception:
+            br = "alpaca"
+        return APP.get(br, APP["alpaca"])
+
+    @app.get("/manifest.webmanifest")
+    def manifest():
+        name, short, icon, color = app_info()
+        return JSONResponse({
+            "id": f"/?app={icon}", "name": name, "short_name": short, "start_url": "/", "scope": "/",
+            "display": "standalone", "orientation": "any", "background_color": "#f4f6fa", "theme_color": color,
+            "description": "Your trading bots: positions, strategy, accounts and alerts.",
+            "icons": [{"src": f"/icons/{icon}-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+                      {"src": f"/icons/{icon}-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+                      {"src": f"/icons/{icon}-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}],
+        }, media_type="application/manifest+json")
+
+    @app.get("/sw.js")
+    def service_worker():
+        return FileResponse(STATIC / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/offline.html")
+    def offline():
+        return FileResponse(STATIC / "offline.html", media_type="text/html")
+
+    @app.get("/icons/{name}")
+    def icons(name: str):
+        f = STATIC / "icons" / name
+        if not (name.endswith(".png") and "/" not in name and ".." not in name and f.exists()):
+            raise HTTPException(404)
+        return FileResponse(f, media_type="image/png", headers={"Cache-Control": "public, max-age=604800"})
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return FileResponse(STATIC / "icons" / f"{app_info()[2]}-192.png", media_type="image/png")
+
     @app.get("/", dependencies=[Depends(auth)])
     def index():
         return FileResponse(STATIC / "index.html")

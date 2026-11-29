@@ -4,7 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Paper Trader</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E%F0%9F%93%88%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="/favicon.ico">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#2563eb" id="metaTheme">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="/icons/paper-180.png" id="touchIcon">
 <style>
 :root, [data-theme="light"]{
   --bg:#f4f6fa;--panel:#ffffff;--panel2:#f0f3f8;--line:#e2e7ef;--line2:#edf0f5;--text:#14213d;--muted:#5b6b85;--dim:#93a0b5;
@@ -189,6 +194,10 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   .hide-sm{display:none}.show-sm{display:block}
   .retgrid{grid-template-columns:repeat(4,1fr);gap:6px}.retgrid b{font-size:14px}
 }
+
+/* installed-app mode: respect phone notches / status bar */
+html.standalone header{padding-top:env(safe-area-inset-top)}
+html.standalone main{padding-bottom:calc(60px + env(safe-area-inset-bottom))}
 </style>
 </head>
 <body>
@@ -204,6 +213,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <span class="pill" id="marketPill">Market —</span>
     <div class="spacer"></div>
     <span class="muted" style="font-size:13px" id="updated"></span>
+    <button class="btn hidden" id="installBtn" title="Install this dashboard as an app">⬇ Install app</button>
     <button class="iconbtn" id="themeBtn" title="Switch light/dark">🌙</button>
     <span id="controls"></span>
   </div>
@@ -460,6 +470,18 @@ async function api(path, body){
   const j = await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(j.detail || j.error || r.statusText);
   return j;
+}
+
+/* ---------------- installable app ---------------- */
+let installEvt = null;
+if("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(()=>{});
+window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); installEvt = e; $("#installBtn").classList.remove("hidden"); });
+window.addEventListener("appinstalled", () => { installEvt = null; $("#installBtn").classList.add("hidden"); });
+$("#installBtn").onclick = async () => { if(!installEvt) return; installEvt.prompt(); await installEvt.userChoice.catch(()=>{}); installEvt = null; $("#installBtn").classList.add("hidden"); };
+if(matchMedia("(display-mode: standalone)").matches) document.documentElement.classList.add("standalone");
+function brandApp(){   // per-dashboard color + icon (Paper blue, Robinhood green, Webull amber)
+  const k = {robinhood:["robinhood","#0f9d58"], webull:["webull","#d97706"]}[S?.broker] || ["paper","#2563eb"];
+  $("#metaTheme").setAttribute("content", k[1]); $("#touchIcon").setAttribute("href", `/icons/${k[0]}-180.png`);
 }
 
 /* ---------------- theme ---------------- */
@@ -1110,12 +1132,14 @@ function renderSwitcher(){
                                   : "The Webull bot isn't set up yet: copy config.webull.example.yaml to config.webull.yaml, then run Update now.cmd";
       a.onclick = () => alertErr(new Error(a.title)); return; }
     a.onclick = null;
-    a.href = `${location.protocol}//${location.hostname}:${port}/`;
+    // behind Tailscale Serve (HTTPS) the dashboards live on 443 / 8443 / 10000 instead of 8088 / 8089 / 8090
+    const tsPort = {alpaca:"", robinhood:":8443", webull:":10000"}[b];
+    a.href = location.protocol === "https:" ? `https://${location.hostname}${tsPort}/` : `${location.protocol}//${location.hostname}:${port}/`;
   });
 }
 
 function renderHeader(){
-  renderSwitcher();
+  renderSwitcher(); brandApp();
   $("#accountsTabBtn").classList.toggle("hidden", !(S.switcher && (S.switcher.robinhood_connected || S.switcher.webull_connected)));
   $("#marketPill").className = "pill " + (S.clock.is_open ? "ok" : "");
   $("#marketPill").textContent = S.clock.is_open ? "● Market open" : "Market closed";

@@ -11,3 +11,4 @@ config.robinhood.yaml
 .claude/
 config.webull.yaml
 research/*.csv
+config.swing.yaml

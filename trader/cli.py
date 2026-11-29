@@ -300,6 +300,32 @@ def cmd_watch(s, args):
         print("Problems:", res["errors"])
 
 
+def cmd_swing(s, args):
+    """swing run | status | report | daemon : the paper swing bot."""
+    from .swing import config as swcfg
+    from .swing.ledger import Ledger
+    if args.action == "daemon":
+        from .swing.daemon import loop
+        return loop()
+    cfg = swcfg.load()
+    led = Ledger(swcfg.SWING_STATE)
+    if args.action == "run":
+        from .swing.engine import run_live
+        print(run_live(cfg, send=not args.no_send, force=args.force))
+    elif args.action == "report":
+        from .swing.report import weekly_text
+        print(weekly_text(led, cfg))
+    else:
+        from .swing.engine import resolve_mode
+        b = led.get("book") or {"cash": cfg.start_cash, "positions": {}, "pending": []}
+        print(f"Mode: {resolve_mode(cfg)}  last run: {led.get('last_date') or 'never'}  cash ${b['cash']:,.0f}")
+        for sym, p in b.get("positions", {}).items():
+            print(f"  {sym:6} {p['qty']:g} @ ${p['entry_price']:,.2f}  now ${p['last']:,.2f} ({p['last'] / p['entry_price'] - 1:+.1%})"
+                  f"  stop ${p['peak'] * (1 - cfg.trail_pct):,.2f}")
+        for o in b.get("pending", []):
+            print(f"  next open: {o['side']} {o['qty']:g} {o['symbol']} ({o['reason']})")
+
+
 def cmd_dashboard(s, args):
     import uvicorn
     from .dashboard.app import create_app
@@ -341,6 +367,10 @@ def main(argv=None):
     wb.add_argument("action", choices=["login", "check", "bot"])
     wb.add_argument("--sandbox", action="store_true", help="use the sandbox keys (test money)")
     wb.add_argument("--raw", action="store_true", help="also print raw replies")
+    sw = sub.add_parser("swing", help="paper swing bot: run | status | report | daemon")
+    sw.add_argument("action", choices=["run", "status", "report", "daemon"])
+    sw.add_argument("--force", action="store_true", help="run even if it already ran today / market closed")
+    sw.add_argument("--no-send", action="store_true", help="don't send Telegram messages")
     w = sub.add_parser("watch", help="read-only alerts about your Robinhood/Webull stocks")
     w.add_argument("--send", action="store_true", help="also send new alerts to Telegram")
     d = sub.add_parser("dashboard", help="web dashboard")
@@ -352,7 +382,7 @@ def main(argv=None):
     {"run": cmd_run, "status": cmd_status, "backtest": cmd_backtest, "kill": cmd_kill,
      "resume": cmd_resume, "report": cmd_report, "daemon": cmd_daemon,
      "dashboard": cmd_dashboard, "walkforward": cmd_walkforward,
-     "robinhood": cmd_robinhood, "webull": cmd_webull, "watch": cmd_watch}[args.cmd](s, args)
+     "robinhood": cmd_robinhood, "webull": cmd_webull, "watch": cmd_watch, "swing": cmd_swing}[args.cmd](s, args)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,19 @@ services:
       - ./state:/app/state          # journal.db, KILL switch file, backtest output
       - ./config.yaml:/app/config.yaml   # writable: the dashboard saves settings here
 
+  # ---- Paper swing bot (virtual account, or a 2nd Alpaca paper account via ALPACA_SWING_* keys) ----
+  swing-bot:
+    build: .
+    container_name: swing-bot
+    restart: unless-stopped
+    command: ["python", "-m", "trader", "swing", "daemon"]
+    env_file: .env
+    environment:
+      TZ: America/New_York
+    volumes:
+      - ./state:/app/state
+      - ./config.swing.yaml:/app/config.swing.yaml
+
   dashboard:
     build: .
     container_name: papertrader-dashboard
@@ -24,6 +37,7 @@ services:
       - "8088:8088"                 # open http://<server-ip>:8088 (keep it on your LAN / Tailscale)
     volumes:
       - ./state:/app/state
+      - ./config.swing.yaml:/app/config.swing.yaml
       - ./config.yaml:/app/config.yaml
 
   # ---- Robinhood Agentic account (REAL MONEY; shadow mode until live_orders: true) ----
@@ -58,6 +72,7 @@ services:
       - "8089:8089"                 # http://localhost:8089
     volumes:
       - ./state:/app/state
+      - ./config.swing.yaml:/app/config.swing.yaml
       - ./config.robinhood.yaml:/app/config.robinhood.yaml
 
   # ---- Webull bot (starts in Webull's sandbox + shadow mode) ----
@@ -91,4 +106,5 @@ services:
       - "8090:8090"                 # http://localhost:8090
     volumes:
       - ./state:/app/state
+      - ./config.swing.yaml:/app/config.swing.yaml
       - ./config.webull.yaml:/app/config.webull.yaml

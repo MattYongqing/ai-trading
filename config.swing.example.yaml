@@ -1,0 +1,24 @@
+# Swing bot settings (PAPER ONLY). Copied to config.swing.yaml on first run.
+# Buys S&P 500 leaders breaking out to a new 50-day high on heavy volume (while SPY is above its
+# 200-day average), sells on a 15% trailing stop or a close below the 50-day average.
+# Decides after the close, trades at the next open. Backtest 2016-2026: ~14%/yr, worst drop -21%.
+swing:
+  mode: auto              # auto = Alpaca paper if ALPACA_SWING_API_KEY/SECRET are in .env, else a virtual $100k account
+  start_cash: 100000      # virtual account only
+  cost: 0.0005            # virtual fills: spread + slippage per side
+  max_positions: 10
+  position_pct: 0.10      # of account value per new position
+  breakout_days: 50
+  volume_mult: 1.5
+  rs_min: 0.80            # 6-month return in the top 20% of the index
+  rs_days: 126
+  trend_sma: 200
+  min_price: 10
+  min_dollar_volume: 20000000
+  market_filter: true
+  earnings_skip_days: 5
+  trail_pct: 0.15
+  exit_sma: 50
+  run_time: "16:45"       # ET, weekdays
+  report_day: fri
+  universe: []            # empty = current S&P 500

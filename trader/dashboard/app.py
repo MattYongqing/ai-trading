@@ -338,6 +338,34 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
         h = cache.get("all_accounts", 300, all_holdings)
         return run(settings(), send=False, holdings=h)
 
+    @app.get("/api/swing", dependencies=[Depends(auth)])
+    def api_swing():
+        """The paper swing bot: account, positions, today's candidates, trades, weekly reviews."""
+        from ..swing import config as swcfg
+        from ..swing.engine import resolve_mode
+        from ..swing.ledger import Ledger, clean
+        from ..swing.report import stats
+        try:
+            cfg = swcfg.load()
+            cfg_err = None
+        except Exception as e:
+            cfg, cfg_err = swcfg.SwingConfig(), str(e)
+        led = Ledger(swcfg.SWING_STATE)
+        try:
+            mode = resolve_mode(cfg)
+        except Exception as e:
+            mode = f"error: {e}"
+        rev_dir = swcfg.SWING_STATE / "reviews"
+        reviews = []
+        if rev_dir.exists():
+            for f in sorted(rev_dir.glob("*.md"), reverse=True)[:12]:
+                reviews.append({"date": f.stem, "text": f.read_text(errors="replace")[:20000]})
+        book = led.get("book") or {"cash": cfg.start_cash, "positions": {}, "pending": []}
+        return clean({"config": swcfg.to_dict(cfg), "config_error": cfg_err, "mode": mode, "last_date": led.get("last_date"),
+                      "start_date": led.get("start_date"), "stats": stats(led), "day": led.last_day(), "book": book,
+                      "equity": led.equity_series(), "trades": led.trades(200), "orders": led.orders(60),
+                      "events": led.events(30), "reviews": reviews})
+
     @app.get("/api/equity", dependencies=[Depends(auth)])
     def api_equity(period: str = "1M"):
         tf = {"1D": "5Min", "1W": "1H", "1M": "1D", "3M": "1D", "1A": "1D", "all": "1D"}.get(period)

@@ -211,6 +211,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <button data-tab="overview" class="on">📊 Overview</button>
     <button data-tab="strategy">🧭 Strategy</button>
     <button data-tab="accounts" class="hidden" id="accountsTabBtn">💼 All accounts</button>
+    <button data-tab="swing">🎯 Swing</button>
     <button data-tab="activity">📝 Bot activity</button>
     <button data-tab="settings">⚙️ Settings</button>
     <button data-tab="experiments">🧪 Experiments</button>
@@ -391,6 +392,38 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     </div>
   </section>
   <!-- EXPERIMENTS -->
+  <!-- SWING BOT (paper) -->
+  <section id="tab-swing" class="hidden">
+    <div class="banner warn" style="display:block;background:var(--accent-bg);color:var(--accent)" id="swBanner">🎯 Paper swing bot</div>
+    <div class="grid g4" id="swKpis"></div>
+    <div class="grid g2" style="margin-top:18px">
+      <div class="card">
+        <h3>📈 Swing account vs SPY <span class="r muted" style="font-size:13px;font-weight:500" id="swSince"></span></h3>
+        <p class="sub">Both start at the same value on the bot's first day. Dashed = SPY.</p>
+        <div class="chart" id="swChart"></div>
+      </div>
+      <div class="card">
+        <h3>🚦 Today</h3>
+        <div id="swToday"></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h3>📦 Open positions</h3>
+      <p class="sub">Each one is sold at the next open if it closes 15% below its highest close since buying (trailing stop) or below its 50-day average, whichever is higher.</p>
+      <div style="overflow-x:auto"><table id="swPos"><thead><tr><th class="l">Stock</th><th>Shares</th><th>Bought</th><th>Now</th><th>Gain</th><th class="hide-sm">Days</th><th>Sell if below</th><th class="hide-sm">Room</th></tr></thead><tbody></tbody></table></div>
+    </div>
+    <div class="grid g11" style="margin-top:18px">
+      <div class="card"><h3>🚀 Today's breakouts</h3><p class="sub">Stocks that met every buy rule at today's close, strongest first.</p><div id="swSignals"></div></div>
+      <div class="card"><h3>👀 Close to breaking out</h3><p class="sub">Pass the trend and strength rules and sit within 3% of their 50-day high.</p><div id="swNear"></div></div>
+    </div>
+    <div class="grid g11" style="margin-top:18px">
+      <div class="card"><h3>📏 Live vs backtest</h3><p class="sub">The backtest of the same engine, 2016–2026. Live numbers mean little until ~20 trades.</p><div id="swVs"></div></div>
+      <div class="card"><h3>🧾 Closed trades</h3><div style="overflow-x:auto;max-height:420px;overflow-y:auto"><table id="swTrades"><thead><tr><th class="l">Stock</th><th>Return</th><th>Days</th><th class="l hide-sm">Why sold</th><th class="l">Closed</th></tr></thead><tbody></tbody></table></div></div>
+    </div>
+    <div class="card" style="margin-top:18px"><h3>🗒️ Weekly reviews</h3><p class="sub">Each Saturday the results are analyzed and, when the evidence supports it, the settings are adjusted (paper only).</p><div id="swReviews"></div></div>
+    <div class="card" style="margin-top:18px"><h3>⚙️ Settings <span class="r muted" style="font-size:13px;font-weight:500">config.swing.yaml</span></h3><div id="swCfg"></div></div>
+  </section>
+
   <section id="tab-experiments" class="hidden">
     <div class="card">
       <h3>Experiment log <span class="r muted" style="font-size:12px">every backtest and walk-forward run, with its exact settings</span></h3>
@@ -447,6 +480,7 @@ document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = () =>
   if(tab==="settings" && !cfgLoaded) loadConfig();
   if(tab==="experiments") loadExperiments();
   if(tab==="accounts") loadAllAccounts();
+  if(tab==="swing") loadSwing();
   redrawAll();
 });
 
@@ -692,6 +726,75 @@ function renderAcct(){
   if(n>1){ $("#acctPrev").onclick = () => openAcct((ACCT_OPEN-1+n)%n); $("#acctNext").onclick = () => openAcct((ACCT_OPEN+1)%n); }
   document.querySelectorAll("#acctSort button").forEach(b => { b.classList.toggle("on", b.dataset.k===acctSort);
     b.onclick = () => { acctSort = b.dataset.k; renderAcct(); }; });
+}
+
+
+/* ---------------- swing bot (paper) ---------------- */
+let SW = null;
+async function loadSwing(){
+  try{ SW = await api("/api/swing"); renderSwing(); }
+  catch(e){ $("#swBanner").innerHTML = `<span class="down">Couldn't load the swing bot: ${esc(e.message)}</span>`; }
+}
+function renderSwing(){
+  const d = SW, st = d.stats || {}, c = d.config, day = d.day || {}, X = st.expect || {};
+  const virtual = d.mode === "virtual";
+  $("#swBanner").innerHTML = `🎯 Paper swing bot · ${virtual ? `virtual $${Math.round(c.start_cash/1000)}k account (real next-day open prices, recorded by the bot)` : d.mode === "alpaca" ? "its own Alpaca paper account" : esc(d.mode)}
+    · decides after the close (${esc(c.run_time)} ET), trades at the next open · no real money${d.config_error?`<br><span class="down">⚠️ config.swing.yaml: ${esc(d.config_error)}</span>`:""}`;
+  const kpi = (icon, label, big, small, cl="") => `<div class="card kpi"><div class="label">${icon} ${label}</div><div class="big num ${cl}">${big}</div><div class="small">${small}</div></div>`;
+  const eqv = st.equity ?? d.book.cash, ret = st.return ?? 0, spyr = st.spy_return;
+  $("#swKpis").innerHTML =
+    kpi("💰","Swing account", fmt$(eqv,0), d.last_date ? `${fmtP(ret,1)} since ${esc(st.start||d.start_date)}` : "first run after the next close", cls(ret)) +
+    kpi("🆚","vs SPY", spyr==null ? "—" : fmtP(ret - spyr,1), spyr==null ? "starts with the first run" : `SPY ${fmtP(spyr,1)} over the same days`, spyr==null?"":cls(ret - spyr)) +
+    kpi("📦","Open positions", `${Object.keys(d.book.positions||{}).length} / ${c.max_positions}`, `${(d.book.pending||[]).length} order${(d.book.pending||[]).length===1?"":"s"} for the next open`) +
+    kpi("🎯","Closed trades", `${st.trades||0}`, st.trades ? `won ${fmtP(st.win_rate,0,false)} (backtest ${fmtP(X.win_rate,0,false)})` : "backtest: about 1 a week");
+  const eq = d.equity || [];
+  $("#swSince").textContent = eq.length ? `${eq.length} trading day${eq.length===1?"":"s"}` : "";
+  if(eq.length >= 2){
+    const s0 = eq[0].spy, e0 = eq[0].equity;
+    lineChart($("#swChart"), [
+      {name:"Swing", color:css("--accent"), area:true, points:eq.map(r=>[new Date(r.date+"T16:00:00").getTime(), r.equity])},
+      {name:"SPY", color:css("--dim"), dashed:true, points:eq.map(r=>[new Date(r.date+"T16:00:00").getTime(), s0 ? r.spy/s0*e0 : null])}], {money:true, dateOnly:true});
+  } else $("#swChart").innerHTML = '<div class="empty">The chart starts after the bot\'s first two runs.</div>';
+  // today
+  const ok = day.market_ok;
+  $("#swToday").innerHTML = !day.date ? `<div class="empty">No run yet. The first run is today or the next weekday at ${esc(c.run_time)} ET.</div>` : `
+    <div class="kv"><span>Last run</span><b>${esc(day.date)}</b></div>
+    <div class="kv"><span>Market filter (SPY vs 200-day)</span><b class="${ok?"up":"down"}">${ok?"✓ buying allowed":"✗ no new buys"} <span class="muted" style="font-weight:500">${day.spy&&day.spy_sma200?fmtP(day.spy/day.spy_sma200-1,1):""}</span></b></div>
+    <div class="kv"><span>Breakouts found</span><b>${(day.signals||[]).length}</b></div>
+    ${(day.fills||[]).filter(f=>(f.status||"filled")==="filled").map(f=>`<div class="kv"><span>${f.side==="buy"?"🟢 Bought":"🔴 Sold"} <b class="symlink" data-sym="${esc(f.symbol)}">${esc(f.symbol)}</b> at the open</span><b>${fmt$(f.fill_price)}</b></div>`).join("")}
+    ${(day.fills||[]).filter(f=>f.status==="canceled").map(f=>`<div class="kv"><span class="muted">Skipped ${esc(f.symbol)}</span><span class="muted">${esc(f.note||"")}</span></div>`).join("")}
+    ${(d.book.pending||[]).length ? `<div style="margin-top:8px;font-weight:700;font-size:13.5px">For the next open</div>` + d.book.pending.map(o=>`<div class="kv"><span><span class="chip ${o.side==="buy"?"up":"down"} ${o.side==="buy"?"up":"down"}">${o.side.toUpperCase()}</span> <b class="symlink" data-sym="${esc(o.symbol)}">${esc(o.symbol)}</b> × ${o.qty}</span><span class="muted">${esc(o.reason)}</span></div>`).join("") : `<p class="sub" style="margin:8px 0 0">No orders for the next open.</p>`}`;
+  // positions (from the last run's snapshot, which has stop levels)
+  const pos = (day.positions||[]).sort((a,b)=>b.value-a.value);
+  $("#swPos tbody").innerHTML = pos.length ? pos.map(p=>`<tr class="clickrow" data-sym="${esc(p.symbol)}">
+      <td class="l"><b>${esc(p.symbol)}</b>${p.exit?` <span class="chip down down">selling: ${esc(p.exit)}</span>`:""}</td>
+      <td class="num">${p.qty}</td><td class="num muted">${fmt$(p.entry_price)}<div style="font-size:12px">${esc(p.entry_date)}</div></td>
+      <td class="num"><b>${fmt$(p.last)}</b></td><td class="num ${cls(p.gain)}">${fmtP(p.gain,1)}<div style="font-size:12px">${fmt$(p.qty*(p.last-p.entry_price),0)}</div></td>
+      <td class="num hide-sm">${p.days}</td><td class="num">${fmt$(p.stop)}<div class="muted" style="font-size:12px">${p.stop_sma && p.stop===p.stop_sma ? "50-day avg" : "trailing"}</div></td>
+      <td class="num hide-sm ${p.to_stop!=null&&p.to_stop<0.03?"down":""}">${p.to_stop==null?"—":fmtP(p.to_stop,1,false)}</td></tr>`).join("")
+    : '<tr><td colspan="8" class="empty">No open positions.</td></tr>';
+  const sigRow = r => `<div class="kv clickable" data-sym="${esc(r.symbol)}"><span><b>${esc(r.symbol)}</b> <span class="muted" style="font-size:12.5px">6-mo ${fmtP(r.mom,0)} · vol ${r.vol_ratio?r.vol_ratio.toFixed(1)+"×":"—"}</span></span>
+    <span>${r.status==="buy"?'<span class="chip up up">buying at the open</span>':r.status?`<span class="muted" style="font-size:12.5px">${esc(r.status)}</span>`:""}</span></div>`;
+  $("#swSignals").innerHTML = (day.signals||[]).length ? day.signals.map(sigRow).join("") : `<div class="empty">${day.date ? (ok ? "No breakouts today." : "The market filter is off, so no new buys.") : "No run yet."}</div>`;
+  $("#swNear").innerHTML = (day.near||[]).length ? day.near.map(r=>`<div class="kv clickable" data-sym="${esc(r.symbol)}"><span><b>${esc(r.symbol)}</b> <span class="muted" style="font-size:12.5px">6-mo ${fmtP(r.mom,0)}</span></span><span class="muted">${fmtP(r.gap,1)} from the high</span></div>`).join("") : '<div class="empty">Nothing close right now.</div>';
+  // live vs backtest
+  const row = (label, live, bt, f) => `<div class="kv"><span>${label}</span><b>${live==null?'<span class="muted">—</span>':f(live)} <span class="muted" style="font-weight:500">vs ${f(bt)}</span></b></div>`;
+  $("#swVs").innerHTML = row("Winning trades", st.trades?st.win_rate:null, X.win_rate, v=>fmtP(v,0,false)) +
+    row("Average win", st.avg_win, X.avg_win, v=>fmtP(v,1)) + row("Average loss", st.avg_loss, X.avg_loss, v=>fmtP(v,1)) +
+    row("Days held", st.trades?st.avg_days:null, X.avg_days, v=>Math.round(v)) +
+    row("Worst drop", st.days?st.max_drop:null, X.worst_drop, v=>fmtP(v,1)) +
+    `<p class="sub" style="margin:8px 0 0">Backtest: ${fmtP(X.per_year,1,false)} a year, about ${(X.trades_per_week||1).toFixed(1)} trades a week.</p>`;
+  $("#swTrades tbody").innerHTML = (d.trades||[]).length ? d.trades.map(t=>`<tr class="clickrow" data-sym="${esc(t.symbol)}"><td class="l"><b>${esc(t.symbol)}</b></td>
+      <td class="num ${cls(t.ret)}">${fmtP(t.ret,1)}<div style="font-size:12px">${fmt$(t.pl,0)}</div></td><td class="num">${t.days}</td>
+      <td class="l hide-sm muted">${esc(t.reason)}</td><td class="l muted" style="font-size:13px">${esc(t.exit_date)}</td></tr>`).join("")
+    : '<tr><td colspan="5" class="empty">No closed trades yet. Typical hold: about 40 days.</td></tr>';
+  $("#swReviews").innerHTML = (d.reviews||[]).length ? d.reviews.map((r,i)=>`<details class="card" style="margin-bottom:10px;box-shadow:none" ${i===0?"open":""}>
+      <summary style="cursor:pointer;font-weight:800">${esc(r.date)}</summary><div style="white-space:pre-wrap;font-size:14px;margin-top:8px">${esc(r.text)}</div></details>`).join("")
+    : '<div class="empty">The first weekly review will appear here on Saturday.</div>';
+  const C = [["Positions", `${c.max_positions} × ${fmtP(c.position_pct,0,false)}`], ["Buy", `new ${c.breakout_days}-day high, volume > ${c.volume_mult}× average`],
+    ["Strength", `6-month return in the top ${Math.round((1-c.rs_min)*100)}%`], ["Trend", `above its ${c.trend_sma}-day average${c.market_filter?"; SPY above its 200-day":""}`],
+    ["Sell", `${fmtP(c.trail_pct,0,false)} trailing stop or below the ${c.exit_sma}-day average`], ["Earnings", `skip buys within ${c.earnings_skip_days} days`]];
+  $("#swCfg").innerHTML = C.map(([k,v])=>`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
 }
 
 /* ---------------- holdings watch (alerts) ---------------- */

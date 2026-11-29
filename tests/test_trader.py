@@ -1000,3 +1000,83 @@ def test_watch_schedule_weekdays_once():
     assert d == ["2026-11-30 08:45"]
     assert due_times(s, datetime(2026, 11, 30, 17, 0, tzinfo=ny), set(d)) == ["2026-11-30 16:20"]
     assert due_times(s, datetime(2026, 11, 28, 17, 0, tzinfo=ny), set()) == []     # Saturday
+
+
+# ---------------------------------------------------------------- swing bot (paper)
+def test_swing_step_buy_at_open_then_trailing_stop():
+    from trader.swing.config import SwingConfig
+    from trader.swing.engine import Book, decide, fill_pending
+    cfg = SwingConfig(max_positions=2, position_pct=0.5, trail_pct=0.10, cost=0.0)
+    b = Book(cash=10_000.0)
+    info = decide(b, "d1", {"AAA": 100.0}, {"AAA"}, {"AAA": -0.5}, {"AAA": 90.0}, cfg)
+    assert [o["symbol"] for o in info["orders"]] == ["AAA"] and b.pending[0]["qty"] == 50
+    fill_pending(b, "d2", {"AAA": 102.0}, cfg.cost)                    # fills at the NEXT open
+    assert b.positions["AAA"]["entry_price"] == 102.0 and b.cash == 10_000 - 50 * 102
+    decide(b, "d2", {"AAA": 120.0}, set(), {}, {"AAA": 100.0}, cfg)     # new high close
+    assert b.positions["AAA"]["peak"] == 120.0 and not b.pending
+    info = decide(b, "d3", {"AAA": 107.0}, set(), {}, {"AAA": 100.0}, cfg)   # 10.8% off the high
+    assert info["exits"] == {"AAA": "trailing stop"}
+    trades = []
+    fill_pending(b, "d4", {"AAA": 106.0}, cfg.cost, on_trade=trades.append)
+    assert not b.positions and trades[0]["exit_price"] == 106.0 and abs(trades[0]["ret"] - (106 / 102 - 1)) < 1e-9
+
+
+def test_swing_slots_and_below_50_day_exit():
+    from trader.swing.config import SwingConfig
+    from trader.swing.engine import Book, decide
+    cfg = SwingConfig(max_positions=1, position_pct=0.5, cost=0.0)
+    b = Book(cash=10_000.0, positions={"OLD": {"qty": 10, "entry_price": 50, "entry_date": "d0", "peak": 55, "last": 55, "days": 3}})
+    info = decide(b, "d1", {"OLD": 52.0, "NEW": 20.0, "NEW2": 30.0}, {"NEW", "NEW2"}, {"NEW": -0.9, "NEW2": -0.1},
+                  {"OLD": 53.0}, cfg)
+    assert info["exits"] == {"OLD": "below 50-day"}                     # 52 < 53
+    assert info["chosen"] == ["NEW"] and info["skipped"]["NEW2"] == "no free slot"   # one slot freed, strongest wins
+    info2 = decide(Book(cash=10_000.0), "d1", {"X": 20.0}, {"X"}, {"X": 0}, {}, cfg, earnings_ok=lambda s: False)
+    assert info2["chosen"] == [] and "earnings" in info2["skipped"]["X"]
+
+
+def test_swing_signals_breakout_volume_and_market_filter():
+    from trader.swing.config import SwingConfig
+    from trader.swing.signals import entry_signals, indicators
+    idx = pd.bdate_range("2024-01-01", periods=260)
+    up = np.linspace(50, 100, 260)
+    C = pd.DataFrame({"BRK": up, "FLAT": np.r_[np.linspace(50, 100, 200), np.full(60, 95.0)], "LITE": up}, index=idx)
+    V = pd.DataFrame(1e6, index=idx, columns=C.columns)
+    V.iloc[-1, 0] = 3e6                                                   # BRK: heavy volume on the breakout day
+    M = pd.DataFrame(True, index=idx, columns=C.columns)
+    cfg = SwingConfig(rs_min=0.0, min_dollar_volume=1e6)
+    spy_up = pd.Series(np.linspace(300, 400, 260), index=idx)
+    sig, rank = entry_signals(C, V, M, indicators(C, V, spy_up, cfg), cfg)
+    assert sig.iloc[-1].to_dict() == {"BRK": True, "FLAT": False, "LITE": False}   # LITE: no volume, FLAT: no new high
+    spy_down = pd.Series(np.r_[np.linspace(300, 400, 200), np.linspace(400, 300, 60)], index=idx)
+    sig2, _ = entry_signals(C, V, M, indicators(C, V, spy_down, cfg), cfg)
+    assert not sig2.iloc[-1].any()                                        # SPY below its 200-day: no buying
+
+
+def test_swing_replay_runs_same_engine():
+    from trader.swing.config import SwingConfig
+    from trader.swing.engine import replay
+    rng = np.random.default_rng(1)
+    idx = pd.bdate_range("2020-01-01", periods=600)
+    cols = [f"S{i}" for i in range(30)]
+    C = pd.DataFrame(np.exp(np.cumsum(rng.normal(0.0008, 0.02, (600, 30)), axis=0)) * 50, index=idx, columns=cols)
+    O = C.shift(1).fillna(C) * (1 + rng.normal(0, 0.003, (600, 30)))
+    V = pd.DataFrame(rng.uniform(1e6, 4e6, (600, 30)), index=idx, columns=cols)
+    spy = pd.Series(np.linspace(300, 450, 600), index=idx)
+    M = pd.DataFrame(True, index=idx, columns=cols)
+    eq, trades = replay(O, C, V, M, spy, SwingConfig(min_dollar_volume=1e6), "2021-01-01")
+    assert len(eq) > 300 and eq.iloc[0] == 100_000 and len(trades) > 5
+    assert all(t["exit_date"] > t["entry_date"] for t in trades)
+
+
+def test_swing_config_validation(tmp_path):
+    from trader.swing import config as sc
+    p = tmp_path / "s.yaml"
+    p.write_text("swing:\n  trail_pct: 0.2\n  max_positions: 8\n")
+    c = sc.load(p)
+    assert c.trail_pct == 0.2 and c.max_positions == 8 and c.exit_sma == 50
+    p.write_text("swing:\n  trail_pct: 0.9\n")
+    with pytest.raises(ValueError):
+        sc.load(p)
+    p.write_text("swing:\n  bogus: 1\n")
+    with pytest.raises(ValueError):
+        sc.load(p)

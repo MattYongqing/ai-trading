@@ -94,7 +94,7 @@ try {
                 if ($LASTEXITCODE -eq 0) { Set-Content $envHashFile $envHash; Log ".env changed; containers restarted."; Notify "Paper trader restarted with updated .env settings." }
             } else {
                 $running = docker compose ps --status running --services 2>$null
-                $wanted = @("papertrader") + $(if ($profiles -contains "robinhood") { @("robinhood-bot") } else { @() }) + $(if ($profiles -contains "webull") { @("webull-bot") } else { @() })
+                $wanted = @("papertrader", "swing-bot") + $(if ($profiles -contains "robinhood") { @("robinhood-bot") } else { @() }) + $(if ($profiles -contains "webull") { @("webull-bot") } else { @() })
                 if (($wanted | Where-Object { -not ($running -match $_) }).Count -gt 0) { Log "Containers not running; starting them."; docker compose up -d 2>&1 | Out-Null }
             }
         }
@@ -108,6 +108,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "git pull failed: local code files were edited. Run 'git status' to see which." }
     }
     if (-not (Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+    if (-not (Test-Path config.swing.yaml)) { Copy-Item config.swing.example.yaml config.swing.yaml }
     if (Test-Path .venv\Scripts\python.exe) {
         # uv-made environments have no pip; add it, and never let a broken .venv stop the update
         & .\.venv\Scripts\python.exe -m pip --version *> $null

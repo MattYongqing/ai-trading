@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY trader ./trader
-COPY config.example.yaml config.robinhood.example.yaml config.webull.example.yaml ./
+COPY config.example.yaml config.robinhood.example.yaml config.webull.example.yaml config.swing.example.yaml ./
 
 RUN mkdir -p /app/state
 VOLUME ["/app/state"]

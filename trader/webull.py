@@ -104,16 +104,25 @@ class WebullMCP:
                 await session.initialize()
                 return await fn(session)
 
-    def _run(self, fn):
-        try:
-            return anyio.run(self._session_call, fn)
-        except BaseException as e:  # unwrap anyio exception groups for a readable message
-            inner = e
-            while hasattr(inner, "exceptions") and inner.exceptions:
-                inner = inner.exceptions[0]
-            if isinstance(inner, (KeyboardInterrupt, SystemExit)):
-                raise inner
-            raise RuntimeError(f"Webull error: {type(inner).__name__}: {inner}") from e
+    def _run(self, fn, retries: int = 2):
+        """Run one server session. Webull's helper gives api.webull.com only 5 s at startup and quits on a slow
+        connection ("Connection closed"), so that case is retried a couple of times."""
+        import time
+        for attempt in range(retries + 1):
+            try:
+                return anyio.run(self._session_call, fn)
+            except BaseException as e:  # unwrap anyio exception groups for a readable message
+                inner = e
+                while hasattr(inner, "exceptions") and inner.exceptions:
+                    inner = inner.exceptions[0]
+                if isinstance(inner, (KeyboardInterrupt, SystemExit)):
+                    raise inner
+                transient = "Connection closed" in str(inner) or "timed out" in str(inner).lower()
+                if transient and attempt < retries:
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"Webull error: {type(inner).__name__}: {inner}"
+                                   + (" (Webull didn't answer in time; check the internet connection)" if transient else "")) from e
 
     def tools(self) -> dict[str, dict]:
         """{tool name: {"description": ..., "input_schema": {...}}} (cached)."""

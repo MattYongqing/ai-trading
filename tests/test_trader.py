@@ -913,3 +913,90 @@ def test_dashboard_stock_endpoint(tmp_path, monkeypatch):
     assert d["stats"]["hi52"] >= d["stats"]["last_close"] >= d["stats"]["lo52"]
     assert c.get("/api/stock/NOPE123", auth=("matt", "pw")).status_code == 404
     assert c.get("/api/stock/bad$sym", auth=("matt", "pw")).status_code == 400
+
+
+# ---------------------------------------------------------------- holdings watch
+def _wcfg():
+    from trader.config import WatchConfig
+    return WatchConfig()
+
+
+def test_watch_price_rules():
+    from trader.watch import price_alerts
+    idx = pd.bdate_range("2025-01-01", periods=300)
+    up = pd.Series(np.linspace(100, 160, 300), index=idx)            # steady climb
+    snap = {"close": 160 * 0.93, "prev": 160.0, "date": (idx[-1] + pd.offsets.BDay(1)).date().isoformat()}
+    kinds = {a["kind"] for a in price_alerts("XYZ", up, snap, _wcfg())}
+    assert "move_down" in kinds                                        # -7% day
+    # crosses below the 200-day average
+    s2 = pd.Series(np.r_[np.linspace(100, 120, 250), np.full(49, 120.0)], index=idx[:299])
+    snap2 = {"close": 112.0, "prev": 120.0, "date": idx[299].date().isoformat()}   # below the ~117 average, not a 52-week low
+    kinds2 = {a["kind"] for a in price_alerts("XYZ", s2, snap2, _wcfg())}
+    assert "below200" in kinds2 and "low52" not in kinds2
+    # new 52-week high, small move -> only the high
+    snap3 = {"close": 161.0, "prev": 160.0, "date": snap["date"]}
+    kinds3 = [a["kind"] for a in price_alerts("XYZ", up, snap3, _wcfg())]
+    assert kinds3 == ["high52"]
+
+
+def test_watch_earnings_and_concentration():
+    from datetime import date
+    from trader.watch import concentration_alerts, earnings_alerts
+    today = date(2026, 12, 14)
+    cal = {"NKE": {"date": "2026-12-17", "timing": "pm", "estimate": 0.36}, "FAR": {"date": "2027-01-20", "timing": "am"},
+           "TMR": {"date": "2026-12-15", "timing": "am"}}
+    a = earnings_alerts(cal, today, _wcfg())
+    keys = {x["key"] for x in a}
+    assert "earn:NKE:2026-12-17" in keys and not any("FAR" in k for k in keys)
+    assert "earn1:TMR:2026-12-15" in keys                         # day-before reminder
+    assert "after the close" in next(x["text"] for x in a if x["symbol"] == "NKE")
+    own = {"PLTR": {"value": 700.0}, "AR": {"value": 200.0}, "MP": {"value": 100.0}}
+    c = concentration_alerts(own, _wcfg(), today)
+    assert [x["symbol"] for x in c] == ["PLTR"]
+
+
+def test_watch_news_parsing_keeps_only_relevant_recent():
+    from datetime import datetime, timedelta, timezone
+    from trader.watch import parse_news
+    now = datetime.now(timezone.utc)
+    t = lambda d: (now - timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%S.000+0000")
+    text = ("=== Stock News List ===\n\n[1]\n  title: Big macro story\n  source: X\n  publish_time: " + t(0) +
+            "\n  sentiment: NEUTRAL\n  related_symbols: ['NVDA']\n\n[2]\n  title: MP Materials gets upgrade\n  source: Benzinga\n"
+            "  url: https://example.com/a\n  publish_time: " + t(1) + "\n  sentiment: POSITIVE\n  related_symbols: ['MP']\n\n"
+            "[3]\n  title: Old MP story\n  publish_time: " + t(30) + "\n  related_symbols: ['MP']\n")
+    items = parse_news(text, "MP")
+    assert [i["title"] for i in items] == ["MP Materials gets upgrade"] and items[0]["sentiment"] == "positive"
+
+
+def test_watch_run_sends_each_alert_once(tmp_path, monkeypatch):
+    from trader import watch
+    from trader.config import parse_raw
+    monkeypatch.setattr(watch, "STATE", tmp_path)
+    sent = []
+    monkeypatch.setattr(watch.notify, "send", lambda s, msg: sent.append(msg))
+    monkeypatch.setattr(watch, "_alpaca", lambda s: object())
+    monkeypatch.setattr(watch, "snapshots", lambda alp, syms: {"PLTR": {"close": 90.0, "prev": 100.0, "date": "2026-11-27"}})
+    monkeypatch.setattr(watch, "history", lambda alp, syms: pd.DataFrame())
+    monkeypatch.setattr(watch, "earnings_calendar", lambda syms, days: {})
+    monkeypatch.setattr(watch, "news_for", lambda syms: {"PLTR": [{"title": "Palantir slides", "source": "X"}]})
+    h = {"accounts": [{"broker": "webull", "last4": "1418", "positions": [{"symbol": "PLTR", "value": 690.0}, {"symbol": "AR", "value": 150.0}]}]}
+    s = parse_raw({})
+    r1 = watch.run(s, send=True, holdings=h)
+    assert r1["new"] >= 2 and len(sent) == 1 and "PLTR -10.0%" in sent[0] and "Palantir slides" in sent[0]
+    r2 = watch.run(s, send=True, holdings=h)
+    assert r2["new"] == 0 and len(sent) == 1                      # nothing repeated
+    assert watch.latest()["alerts"]
+
+
+def test_watch_schedule_weekdays_once():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from trader.config import parse_raw
+    from trader.watch import due_times
+    s = parse_raw({})
+    ny = ZoneInfo("America/New_York")
+    assert due_times(s, datetime(2026, 11, 30, 8, 30, tzinfo=ny), set()) == []
+    d = due_times(s, datetime(2026, 11, 30, 9, 0, tzinfo=ny), set())
+    assert d == ["2026-11-30 08:45"]
+    assert due_times(s, datetime(2026, 11, 30, 17, 0, tzinfo=ny), set(d)) == ["2026-11-30 16:20"]
+    assert due_times(s, datetime(2026, 11, 28, 17, 0, tzinfo=ny), set()) == []     # Saturday

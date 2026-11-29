@@ -162,6 +162,7 @@ def cmd_daemon(s, args):
     log.info("Daemon started. Runs at %s ET on trading days. dry_run=%s", s.schedule.run_time, s.dry_run)
     notify.send(s, f"🤖 Paper trader started (runs {s.schedule.run_time} ET, dry_run={s.dry_run}).")
     closed_day, bad_config = None, False  # remember holidays so we don't poll the clock all evening
+    watch_done: set = set()
     while True:
         try:
             s = load_settings(args.config)
@@ -188,6 +189,18 @@ def cmd_daemon(s, args):
             log.exception("Run failed")
             notify.send(s, f"⚠️ Paper trader run failed: {e}")
             time.sleep(600)  # don't hammer on repeated failures
+        # holdings watch (read-only alerts about your Robinhood/Webull stocks): paper daemon only, so
+        # the alerts don't arrive three times
+        if s.broker == "alpaca":
+            from . import watch
+            due = watch.due_times(s, datetime.now(NY), watch_done)
+            if due:
+                watch_done.update(due)
+                try:
+                    res = watch.run(s, send=True)
+                    log.info("Holdings watch: %d alerts (%d new), %d stocks", len(res["alerts"]), res["new"], res["watched"])
+                except Exception as e:  # alerts must never stop trading
+                    log.exception("Holdings watch failed: %s", e)
         time.sleep(30)
 
 
@@ -276,6 +289,17 @@ def _webull_bot_check(s):
           f"Webull will only accept orders for: {', '.join(sorted(b.strategy_symbols()))}")
 
 
+def cmd_watch(s, args):
+    """watch [--send]: check your Robinhood/Webull holdings now and print the alerts."""
+    from . import watch
+    res = watch.run(s, send=args.send)
+    print(f"Checked {res['watched']} stocks at {res['asof']}. {len(res['alerts'])} alerts, {res['new']} not sent before"
+          + (" (sent to Telegram)" if args.send and res["new"] else "") + ".")
+    print(watch.format_message(res["alerts"]) if res["alerts"] else "Nothing to report.")
+    if res["errors"]:
+        print("Problems:", res["errors"])
+
+
 def cmd_dashboard(s, args):
     import uvicorn
     from .dashboard.app import create_app
@@ -317,6 +341,8 @@ def main(argv=None):
     wb.add_argument("action", choices=["login", "check", "bot"])
     wb.add_argument("--sandbox", action="store_true", help="use the sandbox keys (test money)")
     wb.add_argument("--raw", action="store_true", help="also print raw replies")
+    w = sub.add_parser("watch", help="read-only alerts about your Robinhood/Webull stocks")
+    w.add_argument("--send", action="store_true", help="also send new alerts to Telegram")
     d = sub.add_parser("dashboard", help="web dashboard")
     d.add_argument("--host", default="0.0.0.0")
     d.add_argument("--port", type=int, default=8088)
@@ -326,7 +352,7 @@ def main(argv=None):
     {"run": cmd_run, "status": cmd_status, "backtest": cmd_backtest, "kill": cmd_kill,
      "resume": cmd_resume, "report": cmd_report, "daemon": cmd_daemon,
      "dashboard": cmd_dashboard, "walkforward": cmd_walkforward,
-     "robinhood": cmd_robinhood, "webull": cmd_webull}[args.cmd](s, args)
+     "robinhood": cmd_robinhood, "webull": cmd_webull, "watch": cmd_watch}[args.cmd](s, args)
 
 
 if __name__ == "__main__":

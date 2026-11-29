@@ -285,6 +285,59 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
                 "series": {"t": [int(px.index[i].timestamp() * 1000) for i in idx], "close": ser(px),
                            "sma50": ser(sma50), "sma200": ser(sma200)}}
 
+    @app.get("/api/stock/{symbol}/extras", dependencies=[Depends(auth)])
+    def api_stock_extras(symbol: str):
+        """Earnings (Robinhood: next date + beat/miss history) and news (Webull) for one stock. Read-only."""
+        import re
+        sym = symbol.upper().strip()
+        if not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", sym):
+            raise HTTPException(400, "Not a valid ticker")
+        out = {"symbol": sym, "earnings": None, "news": None, "errors": {}}
+        from ..holdings import RH_STATE
+        if (RH_STATE / "robinhood_oauth.json").exists():
+            def earn():
+                from ..robinhood.broker import find_list
+                from ..robinhood.mcp_client import RobinhoodMCP
+                rows = find_list(RobinhoodMCP(RH_STATE).call("get_earnings_results", {"symbol": sym}), "results")
+                today = datetime.now(NY).date().isoformat()
+                q = []
+                for r in rows:
+                    rep, eps = r.get("report") or {}, r.get("eps") or {}
+                    est, act = eps.get("estimate"), eps.get("actual")
+                    q.append({"date": rep.get("date"), "timing": rep.get("timing"), "label": f"Q{r.get('quarter')} {r.get('year')}",
+                              "estimate": float(est) if est not in (None, "") else None,
+                              "actual": float(act) if act not in (None, "") else None})
+                q = [x for x in q if x["date"]]
+                q.sort(key=lambda x: x["date"])
+                nxt = next((x for x in q if x["date"] >= today and x["actual"] is None), None)
+                past = [x for x in q if x["actual"] is not None and x["estimate"] is not None][-8:]
+                return {"next": nxt, "past": past, "beats": sum(x["actual"] > x["estimate"] for x in past)}
+            try:
+                out["earnings"] = cache.get(("earn", sym), 6 * 3600, earn)
+            except Exception as e:
+                out["errors"]["earnings"] = str(e)
+        from .. import webull
+        if webull.connected():
+            try:
+                from ..watch import news_for
+                out["news"] = cache.get(("news", sym), 1800, lambda: news_for([sym], max_age_days=14).get(sym, []))
+            except Exception as e:
+                out["errors"]["news"] = str(e)
+        return out
+
+    @app.get("/api/watch", dependencies=[Depends(auth)])
+    def api_watch():
+        from ..watch import latest
+        return latest()
+
+    @app.post("/api/watch/run", dependencies=[Depends(auth), Depends(csrf)])
+    def api_watch_run():
+        """Check holdings now (no Telegram; scheduled runs send)."""
+        from ..holdings import all_holdings
+        from ..watch import run
+        h = cache.get("all_accounts", 300, all_holdings)
+        return run(settings(), send=False, holdings=h)
+
     @app.get("/api/equity", dependencies=[Depends(auth)])
     def api_equity(period: str = "1M"):
         tf = {"1D": "5Min", "1W": "1H", "1M": "1D", "3M": "1D", "1A": "1D", "all": "1D"}.get(period)

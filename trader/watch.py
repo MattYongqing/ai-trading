@@ -167,12 +167,14 @@ def price_alerts(sym: str, hist: pd.Series | None, snap: dict | None, cfg) -> li
     if len(px) and px.index[-1].date().isoformat() < day:
         px = pd.concat([px, pd.Series([snap["close"]], index=[pd.Timestamp(day)])])
     ret = snap["close"] / snap["prev"] - 1
+    dd = pd.Timestamp(day)
+    nice = f"{dd.strftime('%a %b')} {dd.day}"
     sigma = px.pct_change().iloc[-21:-1].std() if len(px) > 25 else None
     big = abs(ret) >= cfg.move_pct or (sigma and abs(ret) >= max(0.03, cfg.move_sigma * sigma))
     if big:
         usual = f" (a usual day is ±{sigma:.1%})" if sigma else ""
         out.append({"key": f"move:{sym}:{day}", "kind": "move_up" if ret > 0 else "move_down", "symbol": sym,
-                    "text": f"{sym} {ret:+.1%} on {day}{usual}", "change": ret, "date": day})
+                    "text": f"{sym} {ret:+.1%} on {nice}{usual}", "change": ret, "date": day})
     if len(px) >= 202:
         sma = px.rolling(200).mean()
         a0, a1 = px.iloc[-2] >= sma.iloc[-2], px.iloc[-1] >= sma.iloc[-1]

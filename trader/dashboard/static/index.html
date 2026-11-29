@@ -312,6 +312,12 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   <section id="tab-accounts" class="hidden">
     <div class="banner warn" style="display:block;background:var(--accent-bg);color:var(--accent)">👀 View only: all your connected brokerage accounts (Robinhood and Webull). The bots only trade the strategy ETFs marked 🤖; your own stocks are never traded.</div>
     <div class="grid g4" id="aaKpis"></div>
+    <div class="card" style="margin-top:18px">
+      <h3>🔔 Alerts about your stocks <span class="r"><button class="btn" id="watchRun">↻ Check now</button></span></h3>
+      <p class="sub" id="watchAsof">Earnings coming up, big moves, trend breaks, new highs/lows. Sent to Telegram at 8:45 am and 4:20 pm ET on weekdays.</p>
+      <div id="watchList"><div class="empty">Loading…</div></div>
+      <div id="watchEarn" style="margin-top:10px"></div>
+    </div>
     <div class="grid g2" style="margin-top:18px">
       <div class="card">
         <h3>🏦 Value by account <span class="r"><button class="btn" id="aaRefresh">↻ Refresh</button></span></h3>
@@ -688,6 +694,38 @@ function renderAcct(){
     b.onclick = () => { acctSort = b.dataset.k; renderAcct(); }; });
 }
 
+/* ---------------- holdings watch (alerts) ---------------- */
+const W_ICON = {earnings:"📅", move_up:"🚀", move_down:"📉", below200:"⚠️", above200:"✅", high52:"🏔️", low52:"🕳️", concentration:"⚖️"};
+const W_ORDER = ["earnings","move_down","move_up","below200","above200","low52","high52","concentration"];
+let WATCH = null;
+async function loadWatch(){ try{ WATCH = await api("/api/watch"); renderWatch(); }catch(e){ $("#watchList").innerHTML = `<div class="empty down">${esc(e.message)}</div>`; } }
+$("#watchRun").onclick = async () => {
+  const b = $("#watchRun"); b.disabled = true; b.textContent = "Checking…";
+  try{ WATCH = await api("/api/watch/run", {}); renderWatch(); }
+  catch(e){ alertErr(e); }
+  finally{ b.disabled = false; b.textContent = "↻ Check now"; }
+};
+function newsLinks(items, max=2){
+  return (items||[]).slice(0,max).map(n=>`<div style="font-size:13px;margin:3px 0 0 26px">📰 ${n.url?`<a href="${esc(n.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--text)">${esc(n.title)}</a>`:esc(n.title)}
+    <span class="muted">· ${esc(n.source||"")}${n.sentiment?` · <span class="${n.sentiment==="positive"?"up":n.sentiment==="negative"?"down":"muted"}">${esc(n.sentiment)}</span>`:""}</span></div>`).join("");
+}
+function renderWatch(){
+  const w = WATCH || {}, al = [...(w.alerts||[])].sort((a,b)=>(W_ORDER.indexOf(a.kind)-W_ORDER.indexOf(b.kind)) || a.symbol.localeCompare(b.symbol));
+  const errs = Object.entries(w.errors||{}).map(([k,v])=>`${k}: ${v}`).join(" · ");
+  $("#watchAsof").innerHTML = w.asof ? `Checked ${w.watched} stocks at ${tfmt(w.asof)}. Sent to Telegram at 8:45 am and 4:20 pm ET on weekdays (each alert once).${errs?`<br><span class="down">⚠️ ${esc(errs)}</span>`:""}`
+    : "Not checked yet. The first check runs at the next 8:45 am / 4:20 pm ET on a weekday, or press Check now.";
+  $("#watchList").innerHTML = al.length ? al.map(a=>`<div style="padding:8px 0;border-bottom:1px solid var(--line2)">
+      <div style="display:flex;gap:8px;align-items:flex-start"><span style="width:18px">${W_ICON[a.kind]||"•"}</span>
+        <span style="flex:1"><b class="symlink" data-sym="${esc(a.symbol)}">${esc(a.symbol)}</b> ${esc(a.text.replace(new RegExp("^"+a.symbol+"\\s*"), ""))}
+        ${(a.accounts||[]).length?` <span class="muted" style="font-size:12px">· ${a.accounts.map(esc).join(", ")}</span>`:""}</span></div>
+      ${newsLinks(a.news)}</div>`).join("")
+    : (w.asof ? '<div class="empty">Nothing unusual right now. 👍</div>' : "");
+  const earn = Object.entries(w.earnings||{}).sort((a,b)=>a[1].date.localeCompare(b[1].date));
+  $("#watchEarn").innerHTML = earn.length ? `<div class="muted" style="font-size:13px;font-weight:700;margin-bottom:6px">Upcoming earnings for stocks you own (next 2 weeks)</div>
+    <div class="chips">${earn.map(([sym,e])=>{ const d = new Date(e.date+"T12:00:00");
+      return `<span class="chip flat symlink" data-sym="${esc(sym)}" style="text-decoration:none">${esc(sym)} · ${d.toLocaleDateString([], {weekday:"short", month:"short", day:"numeric"})}${e.timing==="am"?" · before open":e.timing==="pm"?" · after close":""}</span>`; }).join(" ")}</div>` : "";
+}
+
 /* ---------------- one stock: detail panel ---------------- */
 let STOCK_SYM = null, STOCK = null, stockPeriod = "1Y";
 const PERIOD_DAYS = {"1M":31, "3M":92, "6M":183, "1Y":366, "3Y":1096, "5Y":1830};
@@ -830,12 +868,39 @@ function renderStock(){
         </div>
         <div class="card"><h3>🤖 What the bot thinks</h3>${botHTML}</div>
       </div>
+      <div class="card" style="margin-top:18px" id="stockExtras"><h3>📅 Earnings and 📰 news</h3><div class="muted" style="font-size:13px">Loading from Robinhood and Webull…</div></div>
       <div class="card" style="margin-top:18px"><h3>💼 What you own</h3>${ownHTML}</div>
     </div>`;
   $("#stockClose").onclick = () => closeStock();
   document.querySelectorAll("#stockPeriod button").forEach(b => { b.classList.toggle("on", b.dataset.p===stockPeriod);
     b.onclick = () => { stockPeriod = b.dataset.p; document.querySelectorAll("#stockPeriod button").forEach(x=>x.classList.toggle("on", x===b)); drawStockChart(); }; });
   drawStockChart();
+  loadStockExtras(sym);
+}
+async function loadStockExtras(sym){
+  const box = () => $("#stockExtras");
+  try{
+    const x = await api("/api/stock/" + encodeURIComponent(sym) + "/extras");
+    if(STOCK_SYM !== sym || !box()) return;
+    const e = x.earnings, parts = [];
+    if(e){
+      const n = e.next;
+      parts.push(n ? `<div class="kv"><span>Next earnings</span><b>${new Date(n.date+"T12:00:00").toLocaleDateString([], {weekday:"short", month:"short", day:"numeric", year:"numeric"})}${n.timing==="am"?" · before the open":n.timing==="pm"?" · after the close":""}${n.estimate!=null?` · expected EPS $${n.estimate.toFixed(2)}`:""}</b></div>`
+                   : `<div class="kv"><span>Next earnings</span><b class="muted">not scheduled yet</b></div>`);
+      if(e.past && e.past.length){
+        parts.push(`<div class="kv"><span>Beat expectations</span><b>${e.beats} of the last ${e.past.length} quarters</b></div>
+          <div style="display:flex;gap:4px;margin:6px 0 4px;flex-wrap:wrap">${e.past.map(q=>{ const r = q.actual > q.estimate ? "beat" : q.actual < q.estimate ? "miss" : "met", c = {beat:"up", miss:"down", met:"flat"}[r];
+            return `<span class="chip ${c} ${c==="flat"?"":c}" title="${esc(q.label)}: EPS $${q.actual} vs $${q.estimate} expected">${esc(q.label.replace(/ (\d{2})(\d{2})$/, " '$2"))} ${r}</span>`; }).join("")}</div>`);
+      }
+    }
+    if(x.news && x.news.length) parts.push(`<div style="margin-top:10px;font-weight:700;font-size:13.5px">Latest news</div>` +
+      x.news.map(n=>`<div style="padding:6px 0;border-bottom:1px solid var(--line2);font-size:14px">${n.url?`<a href="${esc(n.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--text)">${esc(n.title)}</a>`:esc(n.title)}
+        <div class="muted" style="font-size:12px">${esc(n.source||"")}${n.time?" · "+tfmt(n.time):""}${n.sentiment?` · <span class="${n.sentiment==="positive"?"up":n.sentiment==="negative"?"down":""}">${esc(n.sentiment)}</span>`:""}</div></div>`).join(""));
+    else if(x.news) parts.push(`<p class="sub" style="margin:8px 0 0">No news about ${esc(sym)} in the last two weeks.</p>`);
+    if(!e && x.news == null) parts.push(`<p class="sub" style="margin:0">Connect Robinhood or Webull to see earnings dates and news here.</p>`);
+    const errs = Object.values(x.errors||{}); if(errs.length) parts.push(`<div class="muted" style="font-size:12px;margin-top:6px">${esc(errs.join(" · "))}</div>`);
+    box().innerHTML = `<h3>📅 Earnings and 📰 news</h3>` + parts.join("");
+  }catch(err){ if(STOCK_SYM === sym && box()) box().innerHTML = `<h3>📅 Earnings and 📰 news</h3><div class="muted">${esc(err.message)}</div>`; }
 }
 function drawStockChart(){
   const d = STOCK; if(!d) return;
@@ -861,6 +926,7 @@ async function loadAllAccounts(refresh=false){
   }catch(e){ $("#aaAsof").innerHTML = `<span class="down">${esc(e.message)}</span>`; }
 }
 $("#aaRefresh").onclick = () => loadAllAccounts(true);
+document.querySelector('nav button[data-tab="accounts"]').addEventListener("click", () => loadWatch());
 document.querySelectorAll("#aaSort button").forEach(b => b.onclick = () => {
   aaSort = b.dataset.k; document.querySelectorAll("#aaSort button").forEach(x=>x.classList.toggle("on", x===b)); renderAllAccounts(); });
 const brokerChip = a => a.broker==="webull" ? '<span class="pill" style="padding:1px 8px;font-size:12px;background:#e8f1ff;color:#1a56db">Webull</span>'

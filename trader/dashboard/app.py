@@ -143,7 +143,7 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
     @app.get("/api/state", dependencies=[Depends(auth)])
     def api_state():
         s = settings()
-        fast = 60 if s.broker in ("robinhood", "webull") else 10  # be gentle with the brokers' servers
+        fast = {"robinhood": 60, "webull": 180}.get(s.broker, 10)  # be gentle with the brokers' servers (Webull 429s)
         acct = cache.get("acct", fast, lambda: b().account())
         clock = cache.get("clock", 30, lambda: b().clock())
         positions = cache.get("pos", fast, lambda: b().positions_detail())
@@ -316,7 +316,7 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
             j = Journal(s.state_dir)
             runs = [r for r in j.recent_runs(30) if r["kind"] in ("live", "dry")][:1]
             bot["target"] = (runs[0]["targets"] or {}).get(sym, 0.0) if runs else None
-            held = next((p for p in cache.get("pos", 60, lambda: b().positions_detail()) if p["symbol"] == sym), None)
+            held = next((p for p in cache.get("pos", 180 if s.broker == "webull" else 60, lambda: b().positions_detail()) if p["symbol"] == sym), None)
             bot["held"] = held
         except Exception as e:  # the price view should still load
             bot["error"] = str(e)
@@ -441,7 +441,7 @@ def create_app(config_path: str | None = None, broker=None) -> FastAPI:
         s = settings()
         j = Journal(s.state_dir)
         return {"runs": j.recent_runs(60), "journal_orders": j.recent_orders(100),
-                "broker_orders": cache.get("orders", 20, lambda: b().recent_orders(50))}
+                "broker_orders": cache.get("orders", 120 if s.broker == "webull" else 20, lambda: b().recent_orders(50))}
 
     # ------------------------------------------------------------------ settings
     @app.get("/api/config", dependencies=[Depends(auth)])

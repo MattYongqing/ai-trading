@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import uuid
 from pathlib import Path
 
@@ -25,12 +26,18 @@ from .broker import AccountSnapshot
 from .config import Settings
 from .risk import Order
 from .robinhood.broker import DayLedger, _num, find_list, pick
-from .webull import WebullMCP, _key, looks_like_error, short_error, text_balance, text_rows
+from . import webull as _wb
+from .webull import WebullMCP, _key, is_rate_limited, looks_like_error, short_error, text_balance, text_rows
 
 log = logging.getLogger(__name__)
 
 TRADE_TOOLS = ("place_stock_order", "preview_stock_order", "cancel_order")
 ORDER_PREFIX = "ptbot"
+RETRY_WAITS = (15, 30, 60)   # seconds to wait before re-trying an order Webull rate-limited (same order ID)
+
+
+class _Retry(Exception):
+    """Webull didn't take the order for a temporary reason (429 / helper quit); safe to try again."""
 
 
 def _qty(x: float) -> float:
@@ -67,6 +74,19 @@ class WebullBroker:
         self._data = data
         self._acct: dict | None = None
         self._pos: dict[str, dict] = {}
+        self._sleep = time.sleep
+
+    # ------------------------------------------------------------------ trading window
+    def begin_trading(self) -> None:
+        """Called by the engine for a live run: this process gets Webull first; dashboards/alerts back off."""
+        if self.live:
+            self.mcp.priority = True
+            _wb.mark_busy(True)
+
+    def end_trading(self) -> None:
+        if self.live:
+            _wb.mark_busy(False)
+            self.mcp.priority = False
 
     # ------------------------------------------------------------------ data from Alpaca
     @property
@@ -161,15 +181,24 @@ class WebullBroker:
             qty = min(held, o.notional / p["price"])
         return {**args, "entrust_type": "QTY", "quantity": _qty(qty)}
 
-    def _preview(self, args: dict) -> str:
-        """Ask Webull to preview the order (places nothing). Raises if Webull rejects it."""
+    def _preview_args(self, args: dict) -> dict:
         pa = {k: v for k, v in args.items() if k not in ("entrust_type", "total_cash_amount")}
         if args.get("entrust_type") == "AMOUNT":   # preview only takes a share count
             px = self._price(args["symbol"])
             pa["quantity"] = _qty(args["total_cash_amount"] / px) if px else 1
-        res = self.mcp.call("preview_stock_order", pa)
+        return pa
+
+    @staticmethod
+    def _check_preview(args: dict, res) -> None:
+        if is_rate_limited(res):
+            raise _Retry(short_error(res))
         if isinstance(res, str) and re.search(r"validation error|account error|rejected|insufficient", res, re.I):
             raise RuntimeError(f"Webull preview rejected {args['side']} {args['symbol']}: {res.strip()[:160]}")
+
+    def _preview(self, args: dict) -> str:
+        """Ask Webull to preview the order (places nothing). Raises if Webull rejects it."""
+        res = self.mcp.call("preview_stock_order", self._preview_args(args))
+        self._check_preview(args, res)
         return res
 
     def _price(self, sym: str) -> float | None:
@@ -193,13 +222,41 @@ class WebullBroker:
             if self.ledger.spent_today() + o.notional > self.wb.max_day_usd:
                 raise RuntimeError(f"{o} would exceed today's buy limit max_day_usd ${self.wb.max_day_usd:,.0f}; not sent")
         args = self._order_args(o)
-        self._preview(args)
         if not self.live:
+            self._preview(args)
             return "shadow"
-        coid = (ORDER_PREFIX + uuid.uuid4().hex)[:32]
-        res = self.mcp.call("place_stock_order", {**args, "client_order_id": coid})
-        if looks_like_error(res) or (isinstance(res, str) and re.search(r"validation error|account error", res, re.I)):
-            raise RuntimeError(f"Webull refused {o}: {short_error(res)}")
+        coid = (ORDER_PREFIX + uuid.uuid4().hex)[:32]   # fixed for every retry, so Webull can't double-place
+        pa = self._preview_args(args)
+        tries = {"n": 0}
+
+        async def go(call):
+            if tries["n"] > 1 and coid in str(await call("get_order_history", {"account_id": args["account_id"]})):
+                return "already placed"   # an earlier try got through before the connection dropped
+            self._check_preview(args, await call("preview_stock_order", pa))
+            res = await call("place_stock_order", {**args, "client_order_id": coid})
+            if is_rate_limited(res):
+                raise _Retry(short_error(res))
+            if looks_like_error(res) or (isinstance(res, str) and re.search(r"validation error|account error", res, re.I)):
+                raise RuntimeError(f"Webull refused {o}: {short_error(res)}")
+            return res
+
+        last = None
+        for wait in (0, *RETRY_WAITS):
+            if wait:
+                log.warning("Webull didn't take %s (%s); trying again in %ss", o, last, wait)
+                self._sleep(wait)
+            tries["n"] += 1
+            try:
+                self.mcp.session(go)   # ONE server start (one login) for preview + place
+                break
+            except Exception as e:
+                msg = str(e)
+                if not (isinstance(e, _Retry) or is_rate_limited(msg) or "Connection closed" in msg
+                        or "timed out" in msg.lower()):
+                    raise
+                last = short_error(msg) if is_rate_limited(msg) else msg[:120]
+        else:
+            raise RuntimeError(f"Webull didn't take {o} after {1 + len(RETRY_WAITS)} tries: {last}")
         if o.side == "buy":
             self.ledger.add(o.notional)
         log.info("Webull order placed (%s): %s -> %s", self.wb.environment, o, coid)
@@ -208,10 +265,14 @@ class WebullBroker:
     def cancel_open_orders(self) -> None:
         if not self.live:
             return
-        for r in parse_orders(self.mcp.call("get_open_orders", {"account_id": self._aid()})):
-            coid = str(r.get("client_order_id") or "")
-            if coid.startswith(ORDER_PREFIX):   # only this bot's orders; yours are left alone
-                self.mcp.call("cancel_order", {"account_id": self._aid(), "client_order_id": coid})
+        aid = self._aid()
+
+        async def go(call):   # one session for the lookup and all cancels
+            for r in parse_orders(await call("get_open_orders", {"account_id": aid})):
+                coid = str(r.get("client_order_id") or "")
+                if coid.startswith(ORDER_PREFIX):   # only this bot's orders; yours are left alone
+                    await call("cancel_order", {"account_id": aid, "client_order_id": coid})
+        self.mcp.session(go)
 
     def flatten(self) -> None:
         self._read()

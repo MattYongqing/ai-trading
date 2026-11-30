@@ -28,6 +28,13 @@ from .robinhood.mcp_client import parse_result
 STATE_DIR = ROOT / "state" / "webull"
 NEVER_CALL = ("place", "cancel", "modify", "replace", "submit", "create_order", "preview")  # read-only guard
 SERVER_MODULE = "webull_openapi_mcp"
+# Every server start logs in to api.webull.com, and Webull answers HTTP 429 when that happens too often.
+# All containers share state/, so one gate file spaces server starts out across the bots, dashboards and alerts,
+# and while the bot is placing orders everyone else waits their turn.
+GATE_FILE = ROOT / "state" / "webull" / ".gate"
+BUSY_FILE = ROOT / "state" / "webull" / ".bot_trading"
+MIN_GAP_S = 6.0      # seconds between Webull server starts, across all processes
+BUSY_FOR_S = 900     # a busy flag older than this is stale (bot crashed mid-run)
 LOGIN_CMD = "python -m trader webull login"
 
 
@@ -54,6 +61,60 @@ def token_dir(environment: str = "prod") -> Path:
     return SANDBOX_STATE_DIR if environment == "sandbox" else STATE_DIR
 
 
+def mark_busy(on: bool = True) -> None:
+    """The trading bot holds Webull: dashboards and alerts back off until it's done."""
+    try:
+        if on:
+            BUSY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            BUSY_FILE.write_text(str(os.getpid()))
+        else:
+            BUSY_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def bot_busy() -> bool:
+    import time
+    try:
+        return time.time() - BUSY_FILE.stat().st_mtime < BUSY_FOR_S
+    except OSError:
+        return False
+
+
+def wait_turn(priority: bool = False) -> None:
+    """Block until MIN_GAP_S has passed since the last Webull server start (any process), then claim the slot.
+    Non-priority callers (dashboards, alerts) get an error while the bot is trading instead of competing with it."""
+    import time
+    if not priority and bot_busy():
+        raise RuntimeError("Webull is busy placing the bot's orders; try again in a few minutes")
+    try:
+        GATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(GATE_FILE, "a+") as f:
+            try:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_EX)
+            except ImportError:   # Windows command line: best effort, no lock
+                pass
+            f.seek(0)
+            try:
+                last = float(f.read().strip() or 0)
+            except ValueError:
+                last = 0.0
+            wait = last + MIN_GAP_S - time.time()
+            if 0 < wait <= MIN_GAP_S:
+                time.sleep(wait)
+            f.seek(0)
+            f.truncate()
+            f.write(f"{time.time():.3f}")
+            f.flush()
+    except OSError:
+        pass
+
+
+def is_rate_limited(text: Any) -> bool:
+    return bool(re.search(r"too many requests|\b429\b|rate-limit", str(text), re.I))
+
+
 def server_env(state_dir: Path = STATE_DIR, *, environment: str = "prod", toolsets: str = "account",
                whitelist: list[str] | None = None, max_order_usd: float | None = None) -> dict[str, str]:
     """Environment for the Webull server. Default: live US account, account tools only (view-only)."""
@@ -78,8 +139,10 @@ class WebullMCP:
     LOGIN_CMD = LOGIN_CMD
 
     def __init__(self, state_dir: Path | None = None, *, environment: str = "prod", toolsets: str = "account",
-                 allow: tuple[str, ...] = (), whitelist: list[str] | None = None, max_order_usd: float | None = None):
+                 allow: tuple[str, ...] = (), whitelist: list[str] | None = None, max_order_usd: float | None = None,
+                 priority: bool = False):
         self.environment = environment
+        self.priority = priority   # True only for the trading bot while it places orders
         self.state_dir = Path(state_dir) if state_dir else token_dir(environment)
         self.toolsets, self.allow = toolsets, frozenset(allow)
         self.whitelist, self.max_order_usd = whitelist, max_order_usd
@@ -109,6 +172,7 @@ class WebullMCP:
         connection ("Connection closed"), so that case is retried a couple of times."""
         import time
         for attempt in range(retries + 1):
+            wait_turn(self.priority)
             try:
                 return anyio.run(self._session_call, fn)
             except BaseException as e:  # unwrap anyio exception groups for a readable message
@@ -119,7 +183,7 @@ class WebullMCP:
                     raise inner
                 transient = "Connection closed" in str(inner) or "timed out" in str(inner).lower()
                 if transient and attempt < retries:
-                    time.sleep(3 * (attempt + 1))
+                    time.sleep((10 if self.priority else 3) * (attempt + 1))
                     continue
                 raise RuntimeError(f"Webull error: {type(inner).__name__}: {inner}"
                                    + (" (Webull didn't answer in time; check the internet connection)" if transient else "")) from e

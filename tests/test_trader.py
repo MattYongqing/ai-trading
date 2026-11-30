@@ -863,6 +863,76 @@ def test_webull_bot_live_orders_and_caps(tmp_path):
     assert cancelled == ["ptbotabc"]               # your own open order is left alone
 
 
+def test_webull_bot_retries_rate_limited_order_with_same_id(tmp_path):
+    from trader.risk import Order
+    b, fake = _wb(tmp_path, live_orders=True)
+    b._sleep = lambda s: None
+    b.snapshot()
+    replies = iter(["Server error: HTTP status: 429 Too Many Requests", "client_order_id: x\norder_id: 1"])
+    orig = fake._reply
+    fake._reply = lambda tool, args: next(replies) if tool == "place_stock_order" and fake.calls.append((tool, dict(args))) is None else orig(tool, args)
+    coid = b.submit(Order("QQQ", "buy", 200.0))
+    places = [a for t, a in fake.calls if t == "place_stock_order"]
+    assert len(places) == 2 and {a["client_order_id"] for a in places} == {coid}   # same ID: can't double-place
+    assert b.ledger.spent_today() == 200.0                                        # counted once
+
+
+def test_webull_bot_retry_skips_order_that_already_went_through(tmp_path):
+    from trader.risk import Order
+    b, fake = _wb(tmp_path, live_orders=True)
+    b._sleep = lambda s: None
+    b.snapshot()
+    state = {"placed": None, "n": 0}
+    orig = fake._reply
+
+    def reply(tool, args):
+        if tool == "place_stock_order":
+            fake.calls.append((tool, dict(args)))
+            state["placed"] = args["client_order_id"]
+            raise RuntimeError("McpError: Connection closed")   # order reached Webull, answer got lost
+        if tool == "preview_stock_order" and state["n"] == 0:
+            state["n"] = 1
+            return orig(tool, args)
+        if tool == "get_order_history":
+            fake.calls.append((tool, dict(args)))
+            return f"    Client Order ID:    {state['placed']}"
+        return orig(tool, args)
+    fake._reply = reply
+    coid = b.submit(Order("QQQ", "buy", 200.0))
+    assert coid == state["placed"]
+    assert len([1 for t, _ in fake.calls if t == "place_stock_order"]) == 1
+
+
+def test_webull_bot_gives_up_after_retries_and_says_why(tmp_path):
+    from trader.risk import Order
+    b, fake = _wb(tmp_path, live_orders=True)
+    waits = []
+    b._sleep = waits.append
+    b.snapshot()
+    orig = fake._reply
+    fake._reply = lambda tool, args: "HTTP status: 429 Too Many Requests" if tool == "place_stock_order" else orig(tool, args)
+    with pytest.raises(RuntimeError, match="after 4 tries.*rate-limiting"):
+        b.submit(Order("QQQ", "buy", 200.0))
+    assert waits == [15, 30, 60] and b.ledger.spent_today() == 0
+
+
+def test_webull_busy_flag_makes_dashboards_wait_not_the_bot(tmp_path, monkeypatch):
+    from trader import webull
+    monkeypatch.setattr(webull, "BUSY_FILE", tmp_path / "busy")
+    monkeypatch.setattr(webull, "GATE_FILE", tmp_path / "gate")
+    monkeypatch.setattr(webull, "MIN_GAP_S", 0.0)
+    b, _ = _wb(tmp_path, live_orders=True)
+    b.mcp = webull.WebullMCP(state_dir=tmp_path)   # real client object; only the gate is exercised
+    b.begin_trading()
+    assert webull.bot_busy() and b.mcp.priority
+    webull.wait_turn(priority=True)                 # the bot goes ahead
+    with pytest.raises(RuntimeError, match="busy placing"):
+        webull.wait_turn(priority=False)            # dashboards/alerts back off
+    b.end_trading()
+    assert not webull.bot_busy() and not b.mcp.priority
+    webull.wait_turn(priority=False)
+
+
 def test_webull_trading_client_allows_only_listed_tools(tmp_path):
     from trader.webull import WebullMCP
     from trader.webull_broker import TRADE_TOOLS

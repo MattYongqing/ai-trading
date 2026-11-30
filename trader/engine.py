@@ -28,6 +28,17 @@ class RunResult:
 
 def run_once(s: Settings, broker, journal: Journal, today: pd.Timestamp | None = None,
              force_rebalance: bool = False) -> RunResult:
+    live = not s.dry_run and hasattr(broker, "begin_trading")
+    if live:
+        broker.begin_trading()   # Webull: this run gets the connection first; dashboards back off
+    try:
+        return _run_once(s, broker, journal, today, force_rebalance)
+    finally:
+        if live:
+            broker.end_trading()
+
+
+def _run_once(s: Settings, broker, journal: Journal, today, force_rebalance: bool) -> RunResult:
     today = pd.Timestamp(today or pd.Timestamp.now(tz="America/New_York")).tz_localize(None).normalize()
     kind = "dry" if s.dry_run else "live"
     snap = broker.snapshot()

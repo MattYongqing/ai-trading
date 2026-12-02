@@ -257,7 +257,8 @@ def looks_like_error(data: Any) -> bool:
 def short_error(data: Any) -> str:
     txt = str(data)
     if re.search(r"too many requests|429", txt, re.I):
-        return "Webull is rate-limiting requests (HTTP 429) - wait a few minutes and refresh"
+        detail = re.sub(r"\s+", " ", re.sub(r"⚠️[^\n]*\n?", "", txt)).strip()[:220]
+        return f"Webull is rate-limiting requests (HTTP 429). Webull said: {detail}"
     if re.search(r"unauthori[sz]ed|token", txt, re.I):
         return "Webull token missing or expired - run 'Connect Webull.cmd' again"
     return txt[:200]

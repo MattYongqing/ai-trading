@@ -119,6 +119,7 @@ def _run_once(s: Settings, broker, journal: Journal, today, force_rebalance: boo
         return res
 
     broker.cancel_open_orders()
+    failed = 0
     sells = [o for o in res.orders if o.side == "sell"]
     buys = [o for o in res.orders if o.side == "buy"]
     for batch in (sells, buys):
@@ -130,8 +131,12 @@ def _run_once(s: Settings, broker, journal: Journal, today, force_rebalance: boo
                 log.exception("Order failed: %s", o)
                 journal.log_order(run_id, o, "", f"error: {e}")
                 res.notes.append(f"Order failed {o}: {e}")
+                failed += 1
         if batch is sells and sells and buys:
             time.sleep(5)  # let market sells fill so their cash is available for buys
+    if failed and res.rebalanced:
+        journal.unmark_rebalance(run_id)   # retry tomorrow instead of sitting in cash until next month
+        res.notes.append(f"{failed} order(s) failed; the bot will try the rebalance again next trading day.")
     res.traded = True
     _alert(s, res, kind)
     return res

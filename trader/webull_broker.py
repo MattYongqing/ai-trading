@@ -17,6 +17,7 @@ Prices, history and the market clock come from Alpaca's free data API, like the 
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 import uuid
@@ -169,8 +170,15 @@ class WebullBroker:
         args = {"account_id": self._aid(), "symbol": o.symbol, "side": o.side.upper(), "order_type": "MARKET",
                 "time_in_force": "DAY", "market": "US", "trading_session": "CORE"}
         if o.side == "buy":
-            # dollar-based (fractional) market buy
-            return {**args, "entrust_type": "AMOUNT", "total_cash_amount": round(o.notional, 2), "quantity": 0}
+            # Whole shares (plain QTY market order). Webull kept refusing dollar-amount (fractional) buys
+            # through the API, while whole-share orders preview fine. Leftover cash under one share stays cash.
+            px = self._live_price(o.symbol)
+            if not px:
+                raise RuntimeError(f"No price for {o.symbol}; not sent")
+            qty = math.floor(o.notional / px)
+            if qty < 1:
+                raise RuntimeError(f"${o.notional:,.2f} is less than one share of {o.symbol} (${px:,.2f}); skipped")
+            return {**args, "entrust_type": "QTY", "quantity": qty}
         p = self._pos.get(o.symbol) or {}
         held = p.get("qty") or 0
         if not held:
@@ -200,6 +208,12 @@ class WebullBroker:
         res = self.mcp.call("preview_stock_order", self._preview_args(args))
         self._check_preview(args, res)
         return res
+
+    def _live_price(self, sym: str) -> float | None:
+        try:
+            return float(self.data.quote(sym)["price"])
+        except Exception:
+            return self._price(sym)
 
     def _price(self, sym: str) -> float | None:
         p = self._pos.get(sym)

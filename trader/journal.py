@@ -37,6 +37,11 @@ class Journal:
         self.db.commit()
         return cur.lastrowid
 
+    def unmark_rebalance(self, run_id: int) -> None:
+        """Orders failed: don't count this run as the month's rebalance, so the next trading day tries again."""
+        self.db.execute("UPDATE runs SET rebalanced=0 WHERE id=?", (run_id,))
+        self.db.commit()
+
     def log_order(self, run_id: int, o, broker_id: str, status: str) -> None:
         self.db.execute(
             "INSERT INTO orders (ts, run_id, symbol, side, notional, close_all, broker_id, status) VALUES (?,?,?,?,?,?,?,?)",

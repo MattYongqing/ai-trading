@@ -850,7 +850,7 @@ def test_webull_bot_live_orders_and_caps(tmp_path):
     coid = b.submit(Order("QQQ", "buy", 200.0))
     assert coid.startswith("ptbot") and len(coid) <= 32
     place = [a for t, a in fake.calls if t == "place_stock_order"][0]
-    assert place["entrust_type"] == "AMOUNT" and place["total_cash_amount"] == 200.0 and place["side"] == "BUY"
+    assert place["entrust_type"] == "QTY" and place["quantity"] == 2 and place["side"] == "BUY"   # whole shares at $100
     with pytest.raises(RuntimeError):
         b.submit(Order("QQQ", "buy", 260.0))       # over per-order cap
     with pytest.raises(RuntimeError):
@@ -931,6 +931,30 @@ def test_webull_busy_flag_makes_dashboards_wait_not_the_bot(tmp_path, monkeypatc
     b.end_trading()
     assert not webull.bot_busy() and not b.mcp.priority
     webull.wait_turn(priority=False)
+
+
+def test_webull_bot_skips_buy_smaller_than_one_share(tmp_path):
+    from trader.risk import Order
+    b, fake = _wb(tmp_path, live_orders=True)
+    b.snapshot()
+    with pytest.raises(RuntimeError, match="less than one share"):
+        b.submit(Order("QQQ", "buy", 60.0))         # $60 at $100/share
+    assert "place_stock_order" not in [c[0] for c in fake.calls]
+
+
+def test_failed_orders_mean_rebalance_is_retried_next_day(tmp_path):
+    from trader.journal import Journal
+    j = Journal(tmp_path)
+    rid = j.log_run("live", 900.0, True, {"BIL": 1.0}, [])
+    assert j.last_rebalance() is not None
+    j.unmark_rebalance(rid)
+    assert j.last_rebalance() is None
+
+
+def test_webull_429_message_keeps_webulls_words():
+    from trader.webull import short_error
+    msg = short_error("Server error (HTTP 429): [TOO_MANY_REQUESTS] fractional orders paused")
+    assert "429" in msg and "fractional orders paused" in msg
 
 
 def test_webull_trading_client_allows_only_listed_tools(tmp_path):

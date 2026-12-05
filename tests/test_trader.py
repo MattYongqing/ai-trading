@@ -1128,6 +1128,33 @@ def test_swing_slots_and_below_50_day_exit():
     assert info2["chosen"] == [] and "earnings" in info2["skipped"]["X"]
 
 
+def test_swing_untradable_signal_is_skipped_and_slot_goes_to_next():
+    from trader.swing.config import SwingConfig
+    from trader.swing.engine import Book, decide
+    cfg = SwingConfig(max_positions=1, position_pct=0.5, cost=0.0)
+    info = decide(Book(cash=10_000.0), "d1", {"BAD": 20.0, "OK": 30.0}, {"BAD", "OK"}, {"BAD": -0.9, "OK": -0.1}, {}, cfg,
+                  blocked={"BAD": "not tradable at Alpaca"})
+    assert info["chosen"] == ["OK"] and info["skipped"]["BAD"] == "not tradable at Alpaca"
+
+
+def test_swing_alpaca_order_check_reports_rejections():
+    from trader.swing.engine import check_orders
+
+    class Acct:
+        def order_status(self, bid):
+            return {"b1": ("filled", 101.5), "b2": ("rejected", None)}[bid]
+
+    pending = [{"id": 1, "symbol": "AAA", "side": "buy", "qty": 10, "reason": "breakout", "broker_id": "b1"},
+               {"id": 2, "symbol": "TECH", "side": "buy", "qty": 137, "reason": "breakout", "broker_id": "b2"},
+               {"id": 3, "symbol": "OLD", "side": "buy", "qty": 5, "reason": "breakout"},            # no broker id
+               {"id": 4, "symbol": "ERR", "side": "buy", "qty": 5, "reason": "breakout", "submit_error": "boom"}]
+    out = {o["symbol"]: o for o in check_orders(pending, Acct(), "d2", {"AAA": 101.5, "OLD": 9.0})}
+    assert out["AAA"]["status"] == "filled" and out["AAA"]["fill_price"] == 101.5 and out["AAA"]["fill_date"] == "d2"
+    assert out["TECH"]["status"] == "rejected" and out["TECH"]["fill_price"] is None
+    assert out["OLD"]["status"] == "filled" and out["OLD"]["fill_price"] == 9.0
+    assert out["ERR"]["status"] == "error" and out["ERR"]["note"] == "boom"
+
+
 def test_swing_signals_breakout_volume_and_market_filter():
     from trader.swing.config import SwingConfig
     from trader.swing.signals import entry_signals, indicators

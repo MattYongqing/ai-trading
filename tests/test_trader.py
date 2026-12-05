@@ -1174,3 +1174,69 @@ def test_swing_config_validation(tmp_path):
     p.write_text("swing:\n  bogus: 1\n")
     with pytest.raises(ValueError):
         sc.load(p)
+
+
+# ---------------------------------------------------------------- Robinhood sign-in renewal
+def _rh(tmp_path, obtained_ago, expires_in=518400):
+    import json, time
+    from trader.robinhood.mcp_client import OAuthMCP
+    (tmp_path / "robinhood_oauth.json").write_text(json.dumps({
+        "client": {"client_id": "cid"}, "obtained_at": time.time() - obtained_ago,
+        "tokens": {"access_token": "old", "refresh_token": "r1", "token_type": "Bearer", "expires_in": expires_in}}))
+    return OAuthMCP(tmp_path)
+
+
+class _FakeHttp:
+    def __init__(self, posts):
+        self.posts = posts
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def get(self, url):
+        class R:
+            status_code = 404
+        return R()
+
+    def post(self, url, data=None, headers=None):
+        self.posts.append((url, data))
+
+        class R:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"access_token": "new", "expires_in": 518400, "token_type": "Bearer"}
+        return R()
+
+
+def test_robinhood_renews_sign_in_a_day_before_expiry(tmp_path, monkeypatch):
+    import httpx, json
+    posts = []
+    monkeypatch.setattr(httpx, "Client", lambda **k: _FakeHttp(posts))
+    fresh = _rh(tmp_path, obtained_ago=3600)
+    assert fresh.refresh() is False and posts == []          # plenty of time left: nothing sent
+    old = _rh(tmp_path, obtained_ago=5.5 * 86400)            # half a day left
+    assert old.refresh() is True
+    assert posts[0][1]["grant_type"] == "refresh_token" and posts[0][1]["refresh_token"] == "r1"
+    saved = json.loads((tmp_path / "robinhood_oauth.json").read_text())
+    assert saved["tokens"]["access_token"] == "new" and saved["tokens"]["refresh_token"] == "r1"
+    assert old.storage.expires_at() > __import__("time").time() + 5 * 86400
+
+
+def test_robinhood_retries_once_after_refusal_with_renewed_sign_in(tmp_path, monkeypatch):
+    from trader.robinhood.mcp_client import LoginRequired
+    m = _rh(tmp_path, obtained_ago=3600)
+    calls = {"n": 0, "refresh": []}
+
+    def once(fn):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise LoginRequired("Sign-in needed")
+        return "ok"
+    monkeypatch.setattr(m, "_once", once)
+    monkeypatch.setattr(m, "refresh", lambda force=False: calls["refresh"].append(force) or force)
+    assert m._run(lambda s: None) == "ok" and calls["n"] == 2 and calls["refresh"] == [False, True]

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -58,9 +59,26 @@ class FileTokenStorage:
         return OAuthToken.model_validate(t) if t else None
 
     async def set_tokens(self, tokens) -> None:
+        self.save_tokens(tokens.model_dump(mode="json", exclude_none=True))
+
+    def save_tokens(self, tok: dict) -> None:
         d = self._read()
-        d["tokens"] = tokens.model_dump(mode="json", exclude_none=True)
+        d["tokens"] = tok
+        d["obtained_at"] = time.time()   # the MCP library forgets this on reload, so we keep it ourselves
         self._write(d)
+
+    def expires_at(self) -> float | None:
+        d = self._read()
+        t = d.get("tokens") or {}
+        if not t.get("expires_in"):
+            return None
+        got = d.get("obtained_at")
+        if got is None:   # files saved before obtained_at existed: the file's own timestamp
+            try:
+                got = self.path.stat().st_mtime
+            except OSError:
+                return None
+        return float(got) + float(t["expires_in"])
 
     async def get_client_info(self):
         from mcp.shared.auth import OAuthClientInformationFull
@@ -148,6 +166,69 @@ class OAuthMCP:
         return OAuthClientProvider(server_url=self.server_url, client_metadata=meta, storage=self.storage,
                                    redirect_handler=redirect_handler, callback_handler=callback_handler)
 
+    # ------------------------------------------------------------------ refresh
+    REFRESH_EARLY_S = 24 * 3600   # renew a day before the sign-in runs out
+
+    def _token_endpoint(self, client) -> str:
+        """Discover the token URL: protected-resource metadata -> authorization-server metadata."""
+        from urllib.parse import urljoin
+        u = urlparse(self.server_url)
+        origin = f"{u.scheme}://{u.netloc}"
+        auth_server = origin
+        for url in (f"{origin}/.well-known/oauth-protected-resource{u.path}", f"{origin}/.well-known/oauth-protected-resource"):
+            try:
+                r = client.get(url)
+                if r.status_code == 200 and r.json().get("authorization_servers"):
+                    auth_server = str(r.json()["authorization_servers"][0]).rstrip("/")
+                    break
+            except Exception:
+                continue
+        a = urlparse(auth_server)
+        a_origin, a_path = f"{a.scheme}://{a.netloc}", a.path.rstrip("/")
+        for url in (f"{a_origin}/.well-known/oauth-authorization-server{a_path}",
+                    f"{a_origin}/.well-known/openid-configuration{a_path}",
+                    f"{auth_server}/.well-known/openid-configuration"):
+            try:
+                r = client.get(url)
+                if r.status_code == 200 and r.json().get("token_endpoint"):
+                    return r.json()["token_endpoint"]
+            except Exception:
+                continue
+        return urljoin(a_origin, "/token")
+
+    def refresh(self, force: bool = False) -> bool:
+        """Renew the access token with the saved refresh token (no browser). True if renewed."""
+        import httpx
+        d = self.storage._read()
+        tok, client_info = d.get("tokens") or {}, d.get("client") or {}
+        if not tok.get("refresh_token") or not client_info.get("client_id"):
+            return False
+        exp = self.storage.expires_at()
+        if not force and exp and time.time() < exp - self.REFRESH_EARLY_S:
+            return False
+        try:
+            with httpx.Client(timeout=20, follow_redirects=True) as c:
+                url = self._token_endpoint(c)
+                data = {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
+                        "client_id": client_info["client_id"], "resource": self.server_url}
+                if client_info.get("client_secret"):
+                    data["client_secret"] = client_info["client_secret"]
+                r = c.post(url, data=data, headers={"Accept": "application/json"})
+            if r.status_code != 200:
+                log.warning("Robinhood sign-in renewal failed: HTTP %s %s", r.status_code, r.text[:200])
+                return False
+            new = r.json()
+            if not new.get("access_token"):
+                return False
+            new.setdefault("refresh_token", tok["refresh_token"])   # some servers don't rotate it
+            new.setdefault("token_type", "Bearer")
+            self.storage.save_tokens(new)
+            log.info("Robinhood sign-in renewed (valid ~%.1f days)", float(new.get("expires_in") or 0) / 86400)
+            return True
+        except Exception as e:
+            log.warning("Robinhood sign-in renewal failed: %s", e)
+            return False
+
     # ------------------------------------------------------------------ calls
     async def _session_call(self, fn):
         from mcp import ClientSession
@@ -160,6 +241,15 @@ class OAuthMCP:
     def _run(self, fn):
         if not self.interactive and not self.storage.has_tokens():
             raise LoginRequired(f"Not connected yet: run `{self.LOGIN_CMD}` on your PC")
+        self.refresh()   # renews only when it's within a day of running out
+        try:
+            return self._once(fn)
+        except LoginRequired:
+            if self.interactive or not self.refresh(force=True):
+                raise
+            return self._once(fn)   # renewed after a refusal: one more try
+
+    def _once(self, fn):
         try:
             return anyio.run(self._session_call, fn)
         except LoginRequired:

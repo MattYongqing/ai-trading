@@ -36,6 +36,7 @@ class Book:
     cash: float
     positions: dict = field(default_factory=dict)   # sym -> {qty, entry_price, entry_date, peak, last, days}
     pending: list = field(default_factory=list)     # [{symbol, side, qty, reason, date, id}]
+    unchecked: list = field(default_factory=list)   # live: broker orders whose outcome lookup failed, retried next run
 
 
 # ----------------------------------------------------------------------------- the daily step
@@ -80,9 +81,10 @@ def fill_pending(book: Book, day: str, opens: dict, cost: float, on_trade=None) 
 
 
 def decide(book: Book, day: str, closes: dict, signals: set, rank: dict, sma_exit: dict, cfg: SwingConfig,
-           earnings_ok=None, blocked: dict | None = None) -> dict:
+           earnings_ok=None, blocked=None) -> dict:
     """Mark to today's close, then queue exits and entries for the next open.
-    blocked: {symbol: reason} for signals that can't be bought (live: not tradable at the broker)."""
+    blocked: optional callable symbol -> reason (str) or None, asked only for signals that would otherwise be
+    bought (live: "not tradable at Alpaca"); a blocked signal doesn't use a slot."""
     for sym, p in book.positions.items():
         c = closes.get(sym)
         if not _nan(c):
@@ -100,9 +102,6 @@ def decide(book: Book, day: str, closes: dict, signals: set, rank: dict, sma_exi
     cands = sorted((s for s in signals if s not in book.positions), key=lambda s: rank.get(s, 0))
     chosen, skipped = [], {}
     for s in cands:
-        if blocked and s in blocked:
-            skipped[s] = blocked[s]
-            continue
         if len(chosen) >= slots:
             skipped[s] = "no free slot"
             continue
@@ -113,6 +112,10 @@ def decide(book: Book, day: str, closes: dict, signals: set, rank: dict, sma_exi
             continue
         if earnings_ok is not None and not earnings_ok(s):
             skipped[s] = f"earnings within {cfg.earnings_skip_days} days"
+            continue
+        why = blocked(s) if blocked else None
+        if why:
+            skipped[s] = why
             continue
         chosen.append(s)
         orders.append({"symbol": s, "side": "buy", "qty": qty, "reason": "breakout", "date": day})
@@ -240,11 +243,18 @@ def resolve_mode(cfg: SwingConfig) -> str:
     return "alpaca" if (cfg.mode == "alpaca" or (cfg.mode == "auto" and has)) else "virtual"
 
 
-def check_orders(pending: list[dict], acct: AlpacaSwing, day: str, filled_syms: dict) -> list[dict]:
+RETRY_RUNS = 5   # give up on an order-status lookup after this many failed runs
+
+
+def check_orders(pending: list[dict], acct: AlpacaSwing, day: str, filled_syms: dict,
+                 unchecked: list[dict] | None = None) -> tuple[list[dict], list[dict]]:
     """What happened at Alpaca to yesterday's orders: filled, rejected, canceled, expired, ...
-    filled_syms: {symbol: fill_price} seen in the position sync, used when an order has no broker id."""
-    out = []
-    for o in pending:
+    filled_syms: {symbol: fill_price} seen in the position sync, used when an order has no broker id.
+    unchecked: orders from earlier runs whose lookup failed. Returns (outcomes, still_unchecked): an order
+    whose lookup fails and that the position sync doesn't show as filled is kept for a retry next run
+    (up to RETRY_RUNS), so a temporary API error doesn't hide a rejection."""
+    out, retry = [], []
+    for o in list(pending) + list(unchecked or []):
         st, px = None, None
         if o.get("broker_id"):
             try:
@@ -252,12 +262,19 @@ def check_orders(pending: list[dict], acct: AlpacaSwing, day: str, filled_syms: 
             except Exception as e:
                 log.warning("swing: order status failed for %s (%s)", o["symbol"], e)
         if st is None:   # no broker id (or lookup failed): judge by the position sync
-            st = "filled" if o["symbol"] in filled_syms else ("error" if o.get("submit_error") else "not filled")
-            px = filled_syms.get(o["symbol"])
+            if o.get("broker_id") and o["symbol"] not in filled_syms:
+                tries = o.get("tries", 0) + 1
+                if tries < RETRY_RUNS:
+                    retry.append({**o, "tries": tries})
+                    continue
+                st = "unknown"
+            else:
+                st = "filled" if o["symbol"] in filled_syms else ("error" if o.get("submit_error") else "not filled")
+                px = filled_syms.get(o["symbol"])
         out.append({"id": o.get("id"), "symbol": o["symbol"], "side": o["side"], "qty": o["qty"], "reason": o["reason"],
                     "status": st, "fill_price": px if st == "filled" else None, "fill_date": day if st == "filled" else None,
-                    "note": o.get("submit_error")})
-    return out
+                    "note": o.get("submit_error") or ("status lookup kept failing" if st == "unknown" else None)})
+    return out, retry
 
 
 def sync_alpaca(book: Book, acct: AlpacaSwing, day: str, opens: dict, on_trade) -> list[dict]:
@@ -293,7 +310,8 @@ def run_live(cfg: SwingConfig, send: bool = True, force: bool = False) -> dict:
     table = members_table(SWING_STATE / "members.csv")
     universe = [u.upper() for u in cfg.universe] or current_members(table)
     b = led.get("book") or {"cash": cfg.start_cash}
-    book = Book(cash=b["cash"], positions=b.get("positions", {}), pending=b.get("pending", []))
+    book = Book(cash=b["cash"], positions=b.get("positions", {}), pending=b.get("pending", []),
+                unchecked=b.get("unchecked", []))
     mode = resolve_mode(cfg)
     syms = sorted(set(universe) | set(book.positions) | {"SPY"})
     O, C, V = fetch_bars(syms, 300)
@@ -320,7 +338,8 @@ def run_live(cfg: SwingConfig, send: bool = True, force: bool = False) -> dict:
         acct0 = AlpacaSwing()
         pending = list(book.pending)
         fills = sync_alpaca(book, acct0, day, O.loc[t].to_dict(), trades.append)
-        order_check = check_orders(pending, acct0, day, {f["symbol"]: f["fill_price"] for f in fills})
+        order_check, book.unchecked = check_orders(pending, acct0, day, {f["symbol"]: f["fill_price"] for f in fills},
+                                                   book.unchecked)
     for o in fills + order_check:
         if o.get("id"):
             led.update_order(o["id"], o["status"], o.get("fill_date"), o.get("fill_price"))
@@ -336,7 +355,13 @@ def run_live(cfg: SwingConfig, send: bool = True, force: bool = False) -> dict:
     top = sorted(sig - set(book.positions), key=lambda x: rank.get(x, 0))[: cfg.max_positions + 10]
     soon = earnings_soon(top, cfg.earnings_skip_days)
     acct = AlpacaSwing() if mode == "alpaca" else None
-    blocked = {x: "not tradable at Alpaca" for x in top if acct and not acct.tradable(x)}
+    not_tradable = []
+
+    def blocked(x):   # asked lazily, only for signals decide() would buy
+        if acct and not acct.tradable(x):
+            not_tradable.append(x)
+            return "not tradable at Alpaca"
+        return None
     info = decide(book, day, Cs.loc[t].to_dict(), sig, rank, ind["sma_exit"].loc[t].to_dict(), cfg,
                   earnings_ok=lambda x: x not in soon, blocked=blocked)
     for o in book.pending:
@@ -381,7 +406,7 @@ def run_live(cfg: SwingConfig, send: bool = True, force: bool = False) -> dict:
                       "fills": [{k: f.get(k) for k in ("symbol", "side", "qty", "fill_price", "status", "note")} for f in fills],
                       "trades": trades, "earnings_soon": soon, "universe": len(universe),
                       "order_problems": [{k: o.get(k) for k in ("symbol", "side", "qty", "status", "note")} for o in problems],
-                      "not_tradable": sorted(blocked)})
+                      "not_tradable": sorted(not_tradable)})
     led.add_equity(day, equity, cash, len(book.positions), float(spy.loc[t]))
     if not led.get("start_date"):
         led.put(start_date=day, start_equity=equity, start_spy=float(spy.loc[t]))
@@ -393,9 +418,8 @@ def run_live(cfg: SwingConfig, send: bool = True, force: bool = False) -> dict:
             lines.append(f"{'🟢 Bought' if f['side'] == 'buy' else '🔴 Sold'} {f['symbol']} at ${f['fill_price']:,.2f}")
     for o in problems:
         lines.append(f"⚠️ Alpaca {o['status']}: {o['side'].upper()} {o['qty']:g} {o['symbol']}" + (f" ({o['note']})" if o.get("note") else ""))
-    for x in sorted(blocked):
-        if x in sig:
-            lines.append(f"⚠️ Skipped {x}: not tradable at Alpaca")
+    for x in sorted(not_tradable):
+        lines.append(f"⚠️ Skipped {x}: not tradable at Alpaca")
     for tr in trades:
         lines.append(f"   {tr['symbol']}: {tr['ret']:+.1%} in {tr['days']} days ({tr['reason']})")
     for o in book.pending:

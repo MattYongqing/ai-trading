@@ -1128,6 +1128,71 @@ def test_swing_slots_and_below_50_day_exit():
     assert info2["chosen"] == [] and "earnings" in info2["skipped"]["X"]
 
 
+def test_swing_untradable_signal_is_skipped_and_slot_goes_to_next():
+    from trader.swing.config import SwingConfig
+    from trader.swing.engine import Book, decide
+    cfg = SwingConfig(max_positions=1, position_pct=0.5, cost=0.0)
+    asked = []
+
+    def blocked(s):
+        asked.append(s)
+        return "not tradable at Alpaca" if s == "BAD" else None
+    info = decide(Book(cash=10_000.0), "d1", {"BAD": 20.0, "OK": 30.0, "LOW": 40.0}, {"BAD", "OK", "LOW"},
+                  {"BAD": -0.9, "OK": -0.1, "LOW": 0.0}, {}, cfg, blocked=blocked)
+    assert info["chosen"] == ["OK"] and info["skipped"]["BAD"] == "not tradable at Alpaca"
+    assert info["skipped"]["LOW"] == "no free slot" and asked == ["BAD", "OK"]   # only asked when it could be bought
+    # lazy check reaches low-ranked signals once the stronger ones are skipped for earnings
+    many = {f"E{i}": -1.0 + i / 100 for i in range(20)}
+    info = decide(Book(cash=10_000.0), "d1", {**{k: 10.0 for k in many}, "BAD2": 10.0, "OK2": 10.0}, set(many) | {"BAD2", "OK2"},
+                  {**many, "BAD2": 0.5, "OK2": 0.6}, {}, cfg, earnings_ok=lambda s: not s.startswith("E"),
+                  blocked=lambda s: "not tradable at Alpaca" if s == "BAD2" else None)
+    assert info["chosen"] == ["OK2"] and info["skipped"]["BAD2"] == "not tradable at Alpaca"
+
+
+def test_swing_alpaca_order_check_reports_rejections():
+    from trader.swing.engine import check_orders
+
+    class Acct:
+        def order_status(self, bid):
+            return {"b1": ("filled", 101.5), "b2": ("rejected", None)}[bid]
+
+    pending = [{"id": 1, "symbol": "AAA", "side": "buy", "qty": 10, "reason": "breakout", "broker_id": "b1"},
+               {"id": 2, "symbol": "TECH", "side": "buy", "qty": 137, "reason": "breakout", "broker_id": "b2"},
+               {"id": 3, "symbol": "OLD", "side": "buy", "qty": 5, "reason": "breakout"},            # no broker id
+               {"id": 4, "symbol": "ERR", "side": "buy", "qty": 5, "reason": "breakout", "submit_error": "boom"}]
+    res, retry = check_orders(pending, Acct(), "d2", {"AAA": 101.5, "OLD": 9.0})
+    assert retry == []
+    out = {o["symbol"]: o for o in res}
+    assert out["AAA"]["status"] == "filled" and out["AAA"]["fill_price"] == 101.5 and out["AAA"]["fill_date"] == "d2"
+    assert out["TECH"]["status"] == "rejected" and out["TECH"]["fill_price"] is None
+    assert out["OLD"]["status"] == "filled" and out["OLD"]["fill_price"] == 9.0
+    assert out["ERR"]["status"] == "error" and out["ERR"]["note"] == "boom"
+
+
+def test_swing_alpaca_order_check_retries_failed_lookups():
+    from trader.swing.engine import RETRY_RUNS, check_orders
+
+    class Down:
+        def order_status(self, bid):
+            raise RuntimeError("api down")
+
+    class Up:
+        def order_status(self, bid):
+            return "rejected", None
+
+    o = {"id": 7, "symbol": "TECH", "side": "buy", "qty": 137, "reason": "breakout", "broker_id": "b7"}
+    filled = {"id": 8, "symbol": "AAA", "side": "buy", "qty": 1, "reason": "breakout", "broker_id": "b8"}
+    res, retry = check_orders([o, filled], Down(), "d2", {"AAA": 50.0})
+    assert [r["symbol"] for r in res] == ["AAA"] and res[0]["status"] == "filled"     # sync proves the fill
+    assert [r["symbol"] for r in retry] == ["TECH"] and retry[0]["tries"] == 1         # kept, not "not filled"
+    res, retry = check_orders([], Up(), "d3", {}, retry)                                # API back next run
+    assert retry == [] and res[0]["id"] == 7 and res[0]["status"] == "rejected"
+    left = [o]
+    for _ in range(RETRY_RUNS):                                                          # gives up eventually
+        res, left = check_orders([], Down(), "d", {}, left)
+    assert left == [] and res[0]["status"] == "unknown"
+
+
 def test_swing_signals_breakout_volume_and_market_filter():
     from trader.swing.config import SwingConfig
     from trader.swing.signals import entry_signals, indicators

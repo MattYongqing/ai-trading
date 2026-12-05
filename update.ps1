@@ -61,6 +61,9 @@ if (Test-Path (Join-Path $PSScriptRoot "state\robinhood\robinhood_oauth.json")) 
     if (-not (Test-Path config.robinhood.yaml)) { Copy-Item config.robinhood.example.yaml config.robinhood.yaml }
 }
 if (Test-Path (Join-Path $PSScriptRoot "config.webull.yaml")) { $profiles += "webull" }
+# Private HTTPS (Caddy) runs once a Cloudflare API token is in .env.
+$envFile = Join-Path $PSScriptRoot ".env"
+if ((Test-Path $envFile) -and (Select-String -Path $envFile -Pattern '^\s*CLOUDFLARE_API_TOKEN\s*=\s*\S' -Quiet)) { $profiles += "https" }
 $env:COMPOSE_PROFILES = ($profiles -join ",")
 
 try {

@@ -1132,9 +1132,13 @@ function renderSwitcher(){
                                   : "The Webull bot isn't set up yet: copy config.webull.example.yaml to config.webull.yaml, then run Update now.cmd";
       a.onclick = () => alertErr(new Error(a.title)); return; }
     a.onclick = null;
+    // Own domain via Caddy: paper.<domain> / robinhood.<domain> / webull.<domain>
+    const sub = {alpaca:"paper", robinhood:"robinhood", webull:"webull"}[b];
+    const m = location.hostname.match(/^(paper|robinhood|webull)\.(.+)$/);
     // behind Tailscale Serve (HTTPS) the dashboards live on 443 / 8443 / 10000 instead of 8088 / 8089 / 8090
     const tsPort = {alpaca:"", robinhood:":8443", webull:":10000"}[b];
-    a.href = location.protocol === "https:" ? `https://${location.hostname}${tsPort}/` : `${location.protocol}//${location.hostname}:${port}/`;
+    a.href = m ? `https://${sub}.${m[2]}/`
+      : location.protocol === "https:" ? `https://${location.hostname}${tsPort}/` : `${location.protocol}//${location.hostname}:${port}/`;
   });
 }
 

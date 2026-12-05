@@ -108,3 +108,21 @@ services:
       - ./state:/app/state
       - ./config.swing.yaml:/app/config.swing.yaml
       - ./config.webull.yaml:/app/config.webull.yaml
+
+  # ---- Private HTTPS with your own domain (Caddy) ----
+  # Started only with the "https" profile. update.ps1 turns it on once CLOUDFLARE_API_TOKEN is in .env.
+  # Opens no ports to the internet: the certificate comes via Cloudflare's DNS API, and Pi-hole points
+  # *.home.hoodinstall.com at this PC's Tailscale IP. Run "Phone app (HTTPS with your domain).cmd".
+  caddy:
+    build: ./caddy
+    container_name: caddy
+    restart: unless-stopped
+    profiles: ["https"]
+    environment:                    # only what Caddy needs; not the whole .env
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      HTTPS_DOMAIN: ${HTTPS_DOMAIN:-home.hoodinstall.com}
+    ports:
+      - "443:443"
+    volumes:
+      - ./state/caddy/data:/data    # certificates (renewed automatically)
+      - ./state/caddy/config:/config

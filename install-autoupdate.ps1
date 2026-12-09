@@ -33,6 +33,9 @@ try {
     $when = "daily at 6:00 pm (sign-in trigger needs admin rights; skipped)"
 }
 
+# Watchdog: every 15 minutes, restarts Docker/the bots if they stop and alerts on missed runs.
+& (Join-Path $PSScriptRoot "install-watchdog.ps1")
+
 git config --global --add safe.directory ($PSScriptRoot -replace '\\', '/') 2>$null
 
 Write-Host "Installed '$name': $when."

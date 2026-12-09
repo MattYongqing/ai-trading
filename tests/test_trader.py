@@ -1240,3 +1240,28 @@ def test_robinhood_retries_once_after_refusal_with_renewed_sign_in(tmp_path, mon
     monkeypatch.setattr(m, "_once", once)
     monkeypatch.setattr(m, "refresh", lambda force=False: calls["refresh"].append(force) or force)
     assert m._run(lambda s: None) == "ok" and calls["n"] == 2 and calls["refresh"] == [False, True]
+
+
+# ---------------------------------------------------------------- watchdog: missed runs
+def test_health_flags_bot_that_did_not_run_today(tmp_path):
+    import json, sqlite3
+    from datetime import datetime, time
+    from trader.health import ET, missed
+    j = tmp_path / "j.db"
+    c = sqlite3.connect(j)
+    c.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY, ts TEXT, kind TEXT)")
+    c.execute("INSERT INTO runs (ts, kind) VALUES ('2026-12-04T15:45:20-05:00', 'live')")
+    c.commit()
+    s = tmp_path / "s.db"
+    c = sqlite3.connect(s)
+    c.execute("CREATE TABLE kv (key TEXT, value TEXT)")
+    c.execute("INSERT INTO kv VALUES ('last_date', ?)", (json.dumps("2026-12-08"),))
+    c.commit()
+    bots = {"Paper bot": (j, "runs", time(16, 10)), "Swing bot": (s, "swing", time(17, 15)),
+            "Webull bot": (tmp_path / "missing.db", "runs", time(16, 10))}   # not set up: ignored
+    yes = lambda d: True
+    at = lambda h, m: datetime(2026, 12, 8, h, m, tzinfo=ET)
+    assert missed(at(15, 0), bots, yes) == []                                  # before the deadline
+    assert missed(at(16, 30), bots, yes) == ["Paper bot didn't run today (last run: 2026-12-04)."]
+    assert missed(at(17, 30), bots, yes) == ["Paper bot didn't run today (last run: 2026-12-04)."]  # swing ran
+    assert missed(at(16, 30), bots, lambda d: False) == []                      # market holiday

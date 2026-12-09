@@ -66,6 +66,12 @@ $envFile = Join-Path $PSScriptRoot ".env"
 if ((Test-Path $envFile) -and (Select-String -Path $envFile -Pattern '^\s*CLOUDFLARE_API_TOKEN\s*=\s*\S' -Quiet)) { $profiles += "https" }
 $env:COMPOSE_PROFILES = ($profiles -join ",")
 
+# Make sure the watchdog task exists (added Dec 2026; installs itself on the next update)
+if (-not (Get-ScheduledTask -TaskName "PaperTrader Watchdog" -ErrorAction SilentlyContinue)) {
+    & (Join-Path $PSScriptRoot "install-watchdog.ps1") | Out-Null
+    if (Get-ScheduledTask -TaskName "PaperTrader Watchdog" -ErrorAction SilentlyContinue) { Log "Installed the watchdog (every 15 minutes)." }
+}
+
 try {
     # Don't restart the bot while it might be trading (9:25 am - 4:05 pm ET on weekdays).
     $et = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId((Get-Date), "Eastern Standard Time")
